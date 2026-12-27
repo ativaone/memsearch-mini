@@ -20,7 +20,7 @@ else:
 
 import tomli_w
 
-DEFAULT_SUMMARIZE_MODELS = {"claude": "haiku", "codex": "gpt-5.1-codex-mini"}
+DEFAULT_SUMMARIZE_MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}
 
 _API_KEY_ENV = {
     "openai": "OPENAI_API_KEY",
@@ -118,7 +118,7 @@ class Config:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
     claude: AgentConfig = field(default_factory=lambda: AgentConfig(summarize_model="haiku"))
-    codex: AgentConfig = field(default_factory=lambda: AgentConfig(summarize_model="gpt-5.1-codex-mini"))
+    codex: AgentConfig = field(default_factory=lambda: AgentConfig(summarize_model="gpt-6-luna"))
     summarize: SummarizeConfig = field(default_factory=SummarizeConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)

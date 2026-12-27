@@ -306,7 +306,7 @@ summarize_model = "haiku"   # passed to `claude -p --model`
 
 [codex]
 summarize_enabled = true
-summarize_model = "gpt-5.1-codex-mini"   # passed to `codex exec -m`
+summarize_model = "gpt-6-luna"   # passed to `codex exec -m`
 
 [summarize]
 mode = "harness"      # harness runs the agent CLI you already have; api calls the vendor over HTTPS

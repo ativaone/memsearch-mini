@@ -59,7 +59,7 @@ def test_defaults_match_the_documented_configuration():
     assert (cfg.embedding.api_key, cfg.embedding.base_url, cfg.embedding.batch_size) == ("", "", 0)
     assert (cfg.chunking.max_chunk_size, cfg.chunking.overlap_lines, cfg.chunking.min_chunk_size) == (1500, 2, 0)
     assert (cfg.claude.summarize_enabled, cfg.claude.summarize_model) == (True, "haiku")
-    assert (cfg.codex.summarize_enabled, cfg.codex.summarize_model) == (True, "gpt-5.1-codex-mini")
+    assert (cfg.codex.summarize_enabled, cfg.codex.summarize_model) == (True, "gpt-6-luna")
     assert (cfg.summarize.mode, cfg.summarize.provider, cfg.summarize.model) == ("harness", "openai", "")
     assert (cfg.summarize.api_key, cfg.summarize.base_url, cfg.summarize.language) == ("", "", "")
     assert cfg.prompts.summarize == ""
@@ -265,7 +265,7 @@ def test_effective_model_falls_back_to_the_provider_default():
 def test_agent_returns_the_platform_section():
     cfg = Config()
     assert cfg.agent("claude").summarize_model == "haiku"
-    assert cfg.agent("codex").summarize_model == "gpt-5.1-codex-mini"
+    assert cfg.agent("codex").summarize_model == "gpt-6-luna"
 
 
 @pytest.mark.parametrize("platform", ["claude", "codex"])
