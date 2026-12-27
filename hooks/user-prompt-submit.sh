@@ -14,6 +14,7 @@ venv_ready || {
 }
 # additionalContext, not systemMessage: systemMessage only reaches the UI, so a
 # hint sent there never tells the model that recall exists (SessionStart injects
-# its memory through the same channel).
-printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "[memsearch-mini] Recall available if needed"}}'
+# its memory through the same channel). It names the skill and says when to use
+# it: a bare "recall is available" gave the model nothing to act on.
+printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "[memsearch-mini] Past sessions of this project are searchable. If this request refers to earlier work, a past decision or its reason, a recurring problem, or something not in this conversation, run the memory-recall skill before answering."}}'
 exit 0

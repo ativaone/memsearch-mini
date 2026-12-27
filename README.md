@@ -48,7 +48,9 @@ markdown, indexes it locally, and hands the relevant parts back the next time th
   derived: delete it and the next index run rebuilds it from the markdown.
 - **Nothing leaves the machine** with the default `onnx` provider: embeddings are computed locally by
   onnxruntime. Only the summarizer talks to a network: the agent CLI you already run, or — with
-  `[summarize] mode = "api"` — the vendor endpoint you configured for it.
+  `[summarize] mode = "api"` — the vendor endpoint you configured for it. It receives the text of the
+  turn plus one short line per command run and file edited, never a tool's output; what looks like
+  a credential in a command line is redacted first, on a best-effort basis.
 
 ## Requirements
 
@@ -203,6 +205,7 @@ Per project:
 | `<project>/.memsearch-mini/memory/YYYY-MM-DD.md` | Daily journal — **the source of truth**. Plain markdown, editable, versionable. |
 | `<project>/.memsearch-mini/index.db` | Derived SQLite index: chunk rows, float32 embeddings, an FTS5 table. Rebuildable. |
 | `<project>/.memsearch-mini/index.lock` | Held by a running indexer; `index --skip-if-locked` gives up instead of queueing. |
+| `<project>/.memsearch-mini/journal.lock` | Held for the instant a journal is being written. |
 | `<project>/.memsearch-mini/pending/` | One small JSON per turn whose summary is in flight (transcript path, turn uuid, time — never content). Empty whenever every turn has been written; see [Hooks](#hooks). |
 
 Under `$MEMSEARCH_MINI_HOME`:
@@ -242,15 +245,20 @@ Codex entries carry the other anchor kind, `<!-- session:<id> rollout:<path> -->
 rollout has no per-turn uuid. The `## Session HH:MM` heading is written lazily — only with the first
 entry of a session that actually produced content — and the anchor itself doubles as the "heading
 already written" marker. The anchors are what makes the third recall layer possible: they point back
-at the raw transcript.
+at the raw transcript, for as long as the host keeps it (Claude Code deletes transcripts after
+`cleanupPeriodDays`, 30 by default). After that the entry is all there is.
+
+A turn has one entry per day. When background work reports back, Claude Code ends the same turn again,
+and the new summary replaces the old entry. The summarizer is given the notes it is about to replace
+and told to keep their facts. A failed summary never replaces a good one. Writers take `<project>/.memsearch-mini/journal.lock` for that.
 
 ### Hooks
 
 | Event | Timeout | What happens |
 |---|---|---|
-| `SessionStart` | 10 s | Prints `[memsearch-mini v<version>] embedding: <provider>/<model> \| index: N chunks, updated … \| memory: <dir>`, injects a `# Recent Memory` block (two newest journals, at most 40 lines and 1800 bytes) as `additionalContext`, and spawns a detached reindex when the index is absent or stale. |
-| `UserPromptSubmit` | 5 s | Pure bash, never starts Python: prints the hint `[memsearch-mini] Recall available if needed`. |
-| `Stop` | 120 s async (Claude), 30 s (Codex) | Records the turn under `.memsearch-mini/pending/`, summarizes it, appends it to today's journal, drops the record, then spawns a detached `index --skip-if-locked`. On Claude it ends with a `systemMessage` — `[memsearch-mini] turn captured`, or `turn recorded without a summary (<reason>)` — which the host shows when the async hook completes: the quiet sign that it is safe to quit. |
+| `SessionStart` | 10 s | Prints `[memsearch-mini v<version>] embedding: <provider>/<model> \| index: N chunks, updated … \| memory: <dir>`, injects a `# Recent Memory` block (two newest journals, at most 40 lines and 6000 bytes; 1800 on Codex) as `additionalContext`, and spawns a detached reindex when the index is absent or stale. |
+| `UserPromptSubmit` | 5 s | Pure bash, never starts Python: adds a one-sentence hint to the prompt telling the model when to run the `memory-recall` skill. |
+| `Stop` | 120 s async (Claude), 30 s (Codex) | Records the turn under `.memsearch-mini/pending/`, summarizes it, appends it to today's journal, drops the record, then spawns a detached `index --skip-if-locked`. It prints nothing for the user: Claude Code passes an async hook's messages to the model, not to the screen. Turns left without a summary are counted on the next SessionStart line. |
 
 There is no SessionEnd hook — nothing needs stopping. On Codex the Stop hook is two-phase: it parses
 the rollout synchronously (Codex may delete it on return), writes a work file, prints `{}`, and lets
@@ -261,9 +269,8 @@ leaves its record behind. A record older than 150 s (a hook cannot outlive its 1
 handed by the next `SessionStart` or `Stop` in that project to a detached `hook recover`, which
 re-reads that exact turn from the transcript (by uuid, so a resumed session does not confuse it),
 writes it into the journal of the day it happened, skips it if it is already there, and reindexes.
-The hook that spawned the worker says so in its status (`recovering N earlier turn(s) in the
-background`); a record too young to touch is reported as `N turn(s) pending, recovery at the next
-turn end`. Codex keeps its own two-phase scheme and does not use the pending directory.
+`SessionStart` says so in its status (`recovering N earlier turn(s) in the background`); a record too
+young to touch is reported as `N turn(s) pending, recovery at the next turn end`. Codex keeps its own two-phase scheme and does not use the pending directory.
 
 Every hook is a no-op when `MEMSEARCH_MINI_DISABLE=1`, which is exactly how the summarizer child avoids
 re-entering the hooks that spawned it.
@@ -341,16 +348,22 @@ the Python standard library: no SDK, no extra to install, no runtime resync.
 | `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1` + `/chat/completions` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` + `/v1/messages` |
 | `google` | `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com` + `/v1beta/models/<model>:generateContent` |
-| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` + `/chat/completions` — models are vendor-prefixed, e.g. `anthropic/claude-haiku-4.5` |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` + `/chat/completions` — models are vendor-prefixed, e.g. `anthropic/claude-haiku-5.5` |
 
 `summarize.base_url` replaces that root, which is how an OpenAI-compatible gateway is reached
 (`OPENAI_BASE_URL` is honoured for `openai` too). `summarize.api_key` is an alternative to exporting
-the variable, and it wins when both are set. `summarize.model` has no default: api mode needs one.
+the variable, and it wins when both are set — so replace it when you change `summarize.provider`.
+`summarize.model` has no default: api mode needs one, spelled the way that provider spells it.
 
 ```bash
 bin/memsearch-mini config set summarize.mode api
-bin/memsearch-mini config set summarize.model gpt-5-mini
+bin/memsearch-mini config set summarize.provider anthropic
+bin/memsearch-mini config set summarize.model claude-haiku-5-5
+bin/memsearch-mini config set summarize.api_key <key>
 ```
+
+Prefer the config file over exporting `ANTHROPIC_API_KEY`: Claude Code reads that variable too, and
+may bill your sessions to the key instead of your plan.
 
 A setup that cannot run is reported once per session on the SessionStart line (`WARNING:
 summarize.model not set — turns recorded without summaries`), and no turn is ever dropped over it:
@@ -389,8 +402,13 @@ never syncs inline — finding no runtime it prints `{}`, loses that one turn an
 SessionStart.
 
 Switching provider or model changes the vectors, so the identity recorded in the index no longer
-matches: the next `index` run empties the database and rebuilds it (and says so on stderr), while
-`search`, `expand` and `stats` refuse with an actionable error until that happens.
+matches: the next `index` run empties the database and rebuilds it (and says so on stderr). Until
+then `search` keeps using the provider the index was built with, taking the key from that provider's
+environment variable: `embedding.api_key` and `embedding.base_url` belong to the configured provider
+and are never sent to another one.
+
+When the query cannot be embedded at all — no key, no network, provider down — `search` answers from
+the FTS5 keyword index alone and says so on stderr.
 
 ## CLI reference
 
@@ -401,9 +419,9 @@ pins the CLI to this checkout.
 |---|---|
 | `memsearch-mini --version` | Version of the installed package. |
 | `memsearch-mini index [PATHS]... [--force] [--skip-if-locked]` | Index markdown; defaults to the project's memory directory. `--force` re-embeds everything, `--skip-if-locked` returns at once when another indexer is running. |
-| `memsearch-mini search QUERY [-k N] [--json]` | Hybrid search: dense cosine + FTS5 keywords, fused with RRF. |
-| `memsearch-mini expand CHUNK_ID [--lines N] [--json]` | The full markdown section a chunk came from. |
-| `memsearch-mini transcript PATH [--turn UUID] [--context N] [--json]` | Render the original conversation — including tool calls — from a Claude Code JSONL or a Codex rollout. |
+| `memsearch-mini search QUERY [-k N] [--json] [--project DIR]` | Hybrid search: dense cosine + FTS5 keywords, fused with RRF. At most one result per turn. `score` only ranks the results of one search; `similarity` is the cosine to the query. Its scale depends on the embedding model, so compare it between searches instead of against a fixed threshold. |
+| `memsearch-mini expand CHUNK_ID [--lines N] [--json] [--project DIR]` | The full markdown section a chunk came from. |
+| `memsearch-mini transcript PATH [--turn UUID] [--context N] [--json]` | Render the original conversation — including tool calls — from a Claude Code JSONL or a Codex rollout. `--turn` shows that whole turn, `--context` adds N turns on each side. |
 | `memsearch-mini config get KEY` · `set KEY VALUE` · `list [--json]` | Read and write `config.toml`. |
 | `memsearch-mini stats` | Chunk count, provider, model and last index time. |
 | `memsearch-mini reset --yes` | Empty this project's index. The markdown is untouched. |
@@ -435,6 +453,11 @@ Exit codes: `0` success, `1` runtime error, `2` usage error, `3` unrecognized tr
   or use a Python whose `sqlite3` was built with FTS5.
 - **A journal is being skipped** — files above `MEMSEARCH_MINI_MAX_FILE_MB` (default 8) are reported as
   failures and skipped; the rest of the run still succeeds. Raise the limit or split the file.
+- **`WARNING: N turn(s) without a summary`** on the SessionStart line — the summarizer is failing, and
+  the reason of the last failure follows. An expired key, a rate limit and a model the vendor retired
+  all look like this.
+- **`no index at …` from `search`** — the command ran outside the project the session was started in.
+  Pass `--project <dir>`.
 - **Codex summaries look truncated** — the rollout text handed to the summarizer is capped at
   `MEMSEARCH_MINI_SUMMARY_MAX_CHARS` characters (default 8000).
 - **A turn is missing from a journal** — look in `<project>/.memsearch-mini/pending/`. A record there means
@@ -453,7 +476,7 @@ once each layer knows about `$MEMSEARCH_MINI_HOME`.
 | Code path | Runs | Writes | Network |
 |---|---|---|---|
 | Hooks and the children they detach (`uv sync`, the indexer, `claude -p`) | outside the Bash sandbox, inside the wrapper | `~/.memsearch-mini`, `<project>/.memsearch-mini`, `~/.claude` (the summarizer's own state) | `claude -p` reaches the API — in `[summarize] mode = "api"` the hook calls the vendor endpoint itself; the first index downloads the model from `huggingface.co` |
-| `memory-recall` skill (`bin/memsearch-mini search` / `expand` / `transcript`) | through the Bash tool, so inside the Bash sandbox | `~/.memsearch-mini/uv-cache` — `uv run` refuses to start when its cache is read-only, even with `--frozen --no-sync` | none once the model is cached |
+| `memory-recall` skill (`bin/memsearch-mini search` / `expand` / `transcript`) | through the Bash tool, so inside the Bash sandbox | `~/.memsearch-mini/uv-cache` — `uv run` refuses to start when its cache is read-only, even with `--frozen --no-sync` | none once the model is cached with `onnx`; a hosted embedding provider is called for every query, so allow its domain or search falls back to keywords |
 | The plugin checkout | — | nothing, ever | — |
 
 ### settings.json
@@ -495,9 +518,8 @@ it — exactly the children this plugin relies on. It is built to survive that:
 - **Stop hook killed mid-summary.** The hook records the turn under `<project>/.memsearch-mini/pending/`
   before it starts `claude -p`; the next `SessionStart` or `Stop` in that project recovers it (see
   [Hooks](#hooks)). The summary lands in the journal of the day the turn happened, so quitting right
-  after an answer costs nothing but the delay. Wait for `[memsearch-mini] turn captured` if the last
-  turn matters; `pending/` is empty when every turn has been written, so a status line can watch it
-  if you want a permanent "still writing" marker.
+  after an answer costs nothing but the delay. `pending/` is empty when every turn has been written:
+  look there if the last turn matters, or have a status line watch it as a "still writing" marker.
 
 ## Uninstall
 
@@ -512,7 +534,7 @@ survived an uninstall.
 | The plugin checkout | **Nothing.** It is read-only at runtime. | Deleting the clone / `/plugin uninstall` |
 | `~/.memsearch-mini/` | Runtime environment, uv cache, downloaded interpreter, embedding model, `config.toml` | `uninstall.sh --purge`, or `rm -rf ~/.memsearch-mini` |
 | `<project>/.memsearch-mini/memory/*.md` | Your journals — **kept**, they are the source of truth | You, by hand |
-| `<project>/.memsearch-mini/index.db`, `index.lock` | Derived index; safe to delete any time | `rm -f <project>/.memsearch-mini/index.db* <project>/.memsearch-mini/index.lock` |
+| `<project>/.memsearch-mini/index.db`, `index.lock`, `journal.lock` | Derived index and locks; safe to delete any time | `rm -f <project>/.memsearch-mini/index.db* <project>/.memsearch-mini/index.lock` |
 | `<project>/.memsearch-mini/pending/` | Records of turns still being summarized; empty in a healthy install | Itself, or `rm -rf` |
 | `~/.codex/hooks.json`, `~/.agents/skills/memory-recall` | Codex wiring | `uninstall.sh` |
 | `~/.codex/hooks.json.bak`, `~/.codex/config.toml.bak` | Your pre-plugin backups — **kept** on purpose | You, by hand |

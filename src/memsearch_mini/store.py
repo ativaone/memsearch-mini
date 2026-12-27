@@ -114,7 +114,8 @@ class SearchHit:
     start_line: int
     end_line: int
     chunk_id: str
-    score: float
+    score: float  # the fused rank: it orders the results of one search and says nothing beyond that
+    similarity: float | None = None  # cosine to the query, None when it was not embedded
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)  # dataclass field order == documented key order
@@ -421,28 +422,34 @@ class Store:
         """Hybrid search: dense cosine similarity fused with BM25 by RRF.
 
         Normalised so a chunk ranked first by both legs scores exactly ``1.0`` and
-        one first by a single leg scores ``0.5``; ties break on the row id.
+        one first by a single leg scores ``0.5``; ties break on the row id.  The score is a
+        rank, so the best of five irrelevant chunks scores as high as a perfect match: each
+        hit also carries its cosine ``similarity``, the only absolute measure there is.
+        An empty *query_vector* searches by keyword alone.
         """
         if top_k <= 0:
             return []
         depth = max(4 * top_k, 50)
         scores: dict[int, float] = {}
-        for leg in (self._dense_ids(query_vector, depth), self._keyword_ids(query_text, depth)):
+        similarities = self._similarities(query_vector)
+        dense = sorted(similarities, key=lambda rowid: (-similarities[rowid], rowid))[:depth]
+        for leg in (dense, self._keyword_ids(query_text, depth)):
             for rank, rowid in enumerate(leg, 1):
                 scores[rowid] = scores.get(rowid, 0.0) + 1.0 / (RRF_K + rank)
         if not scores:
             return []
         ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
-        return self._hydrate(ranked, 2.0 / (RRF_K + 1))
+        return self._hydrate(ranked, 2.0 / (RRF_K + 1), similarities)
 
-    def _dense_ids(self, query_vector: Sequence[float], depth: int) -> list[int]:
+    def _similarities(self, query_vector: Sequence[float]) -> dict[int, float]:
+        """``{rowid: cosine}`` for every chunk; empty when there is no query vector."""
         if query_vector is None or len(query_vector) == 0:
-            return []
+            return {}
         import numpy as np
 
         ids, matrix = self._matrix()
         if matrix.shape[0] == 0:
-            return []
+            return {}
         vector = np.asarray(query_vector, dtype="<f4").reshape(-1)
         if vector.shape[0] != matrix.shape[1]:
             raise IndexMismatch(
@@ -451,10 +458,7 @@ class Store:
             )
         norm = float(np.linalg.norm(vector))
         sims = matrix @ (vector / norm if norm else vector)
-        depth = min(depth, sims.shape[0])
-        top = np.argpartition(-sims, depth - 1)[:depth] if depth < sims.shape[0] else np.arange(sims.shape[0])
-        # ids are loaded ordered by id, so the row index doubles as the id tie-break.
-        return [int(ids[i]) for i in sorted(top.tolist(), key=lambda i: (-float(sims[i]), i))]
+        return dict(zip(ids.tolist(), sims.tolist(), strict=True))
 
     def _keyword_ids(self, query_text: str, depth: int) -> list[int]:
         if not self.fts_enabled:
@@ -496,12 +500,15 @@ class Store:
         self._cache = (token, ids, matrix)
         return ids, matrix
 
-    def _hydrate(self, ranked: list[tuple[int, float]], normaliser: float) -> list[SearchHit]:
+    def _hydrate(self, ranked: list[tuple[int, float]], normaliser: float,
+                 similarities: dict[int, float]) -> list[SearchHit]:  # fmt: skip
         rows: dict[int, tuple] = {}
         for batch in _batched([rowid for rowid, _ in ranked], _MAX_PARAMS):
             sql = f"SELECT id, {_COLUMNS} FROM chunks WHERE id IN ({','.join('?' * len(batch))})"
             rows.update({row[0]: row[1:] for row in self._conn.execute(sql, batch)})
-        return [SearchHit(*rows[rowid], score=score / normaliser) for rowid, score in ranked if rowid in rows]
+        return [SearchHit(*rows[rowid], score=score / normaliser,
+                          similarity=round(similarities[rowid], 4) if rowid in similarities else None)
+                for rowid, score in ranked if rowid in rows]  # fmt: skip
 
 
 async def index_paths(store: Store, embedder: Any, paths: Sequence[str | Path], *, force: bool = False,

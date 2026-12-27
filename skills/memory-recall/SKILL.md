@@ -1,7 +1,8 @@
 ---
 name: memory-recall
-description: "Search and recall relevant memories from past sessions via memsearch-mini. Use when the user's question could benefit from historical context, past decisions, debugging notes, previous conversations, or project knowledge -- especially questions like 'what did I decide about X', 'why did we do Y', or 'have I seen this before'. Also use when you see `[memsearch-mini] Recall available if needed` capability hints injected via SessionStart or UserPromptSubmit. Typical flow: search for 3-5 chunks, expand the most relevant, optionally deep-drill into original transcripts via the anchor format. Skip when the question is purely about current code state (use Read/Grep), ephemeral (today's task only), or the user has explicitly asked to ignore memory."
+description: "Search this project's past sessions (memsearch-mini journals). Use BEFORE answering when the request refers to earlier work or decisions -- 'what did we decide about X', 'why did we do Y', 'have I seen this before', 'continue what we were doing' -- or when history could change the answer: a recurring bug, an approach already tried, a preference, a value or tool chosen earlier. Skip when the question is purely about the current code (use Read/Grep) or the user asked to ignore memory."
 context: fork
+background: false
 allowed-tools: Bash
 ---
 
@@ -15,16 +16,18 @@ Search for memories relevant to: $ARGUMENTS
 
 ## Steps
 
-1. **Search**: Run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini search "<query>" -k 5 --json` to find relevant chunks.
-   - Choose a search query that captures the core intent of the user's question.
-   - Each result carries `content`, `source`, `heading`, `start_line`, `end_line`, `chunk_id` and `score`.
+1. **Search**: Run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini search "<query>" -k 5 --json --project "${CLAUDE_PROJECT_DIR}"` to find relevant chunks.
+   - Choose a search query that captures the core intent of the user's question, in the language the journals are written in. Exact identifiers (file names, error messages, flags) work well.
+   - Each result carries `content`, `source`, `heading`, `start_line`, `end_line`, `chunk_id`, `score` and `similarity`, at most one result per journaled turn.
+   - A `keyword matches only` notice on stderr means the query could not be embedded: the results are literal word matches, so try synonyms too.
 
-2. **Evaluate**: Look at the search results. Skip chunks that are clearly irrelevant or too generic.
+2. **Evaluate**: Read the content and skip what is irrelevant or too generic. Search always returns its best five, even when nothing matches: `score` only ranks them. `similarity` (cosine) can be compared between searches, but its scale depends on the embedding model, so let the content decide. If no result is about the question, search once more with different words.
 
-3. **Expand**: For each relevant result, run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini expand <chunk_id> --json` to get the full markdown section with surrounding context.
+3. **Expand**: For each relevant result, run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini expand <chunk_id> --json --project "${CLAUDE_PROJECT_DIR}"` to get the full markdown section with surrounding context.
 
 4. **Deep drill (optional)**: If an expanded chunk contains a transcript anchor (an HTML comment with session/turn/transcript info) and the original conversation seems critical:
-   - Run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini transcript <path> --turn <uuid> --context 3` to retrieve the original conversation turns, including tool calls.
+   - Run `${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini transcript <path> --turn <uuid>` to retrieve that whole turn, including tool calls. Add `--context 1` for the turns around it.
+   - Claude Code deletes transcripts after a while (30 days by default). `transcript not found` means the journal entry is all that is left.
    - If the command reports an unrecognized transcript format, read the referenced file directly and locate the conversation by the session or turn identifiers from the anchor.
 
 5. **Return results**: Output a curated summary of the most relevant memories. Be concise — only include information that is genuinely useful for the user's current question.

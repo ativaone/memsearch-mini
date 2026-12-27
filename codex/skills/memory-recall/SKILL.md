@@ -1,6 +1,6 @@
 ---
 name: memory-recall
-description: "Search and recall relevant memories from past sessions via memsearch-mini. Use when the user's question could benefit from historical context, past decisions, debugging notes, previous conversations, or project knowledge -- especially questions like 'what did I decide about X', 'why did we do Y', or 'have I seen this before'. Also use when you see `[memsearch-mini] Recall available if needed` capability hints injected via SessionStart or UserPromptSubmit. Typical flow: search for 3-5 chunks, expand the most relevant, optionally deep-drill into original transcripts via the anchor format. Skip when the question is purely about current code state (use Read/Grep), ephemeral (today's task only), or the user has explicitly asked to ignore memory."
+description: "Search this project's past sessions (memsearch-mini journals). Use BEFORE answering when the request refers to earlier work or decisions -- 'what did we decide about X', 'why did we do Y', 'have I seen this before', 'continue what we were doing' -- or when history could change the answer: a recurring bug, an approach already tried, a preference, a value or tool chosen earlier. Skip when the question is purely about the current code (use Read/Grep) or the user asked to ignore memory."
 ---
 
 You are performing memory retrieval for memsearch-mini. Search past memories and return the most relevant context to the current conversation.
@@ -9,11 +9,12 @@ Memory lives in one place per project: `.memsearch-mini/memory/*.md` markdown jo
 
 ## Steps
 
-1. **Search**: Run `__INSTALL_DIR__/bin/memsearch-mini search "<query>" -k 5 --json` to find relevant chunks.
-   - Choose a search query that captures the core intent of the user's question.
-   - Each result carries `content`, `source`, `heading`, `start_line`, `end_line`, `chunk_id` and `score`.
+1. **Search**: Run `__INSTALL_DIR__/bin/memsearch-mini search "<query>" -k 5 --json` to find relevant chunks. Run it from the project's directory, or name that directory with `--project <dir>`.
+   - Choose a search query that captures the core intent of the user's question, in the language the journals are written in. Exact identifiers (file names, error messages, flags) work well.
+   - Each result carries `content`, `source`, `heading`, `start_line`, `end_line`, `chunk_id`, `score` and `similarity`, at most one result per journaled turn.
+   - A `keyword matches only` notice on stderr means the query could not be embedded: the results are literal word matches, so try synonyms too.
 
-2. **Evaluate**: Look at the search results. Skip chunks that are clearly irrelevant or too generic.
+2. **Evaluate**: Read the content and skip what is irrelevant or too generic. Search always returns its best five, even when nothing matches: `score` only ranks them. `similarity` (cosine) can be compared between searches, but its scale depends on the embedding model, so let the content decide. If no result is about the question, search once more with different words.
 
 3. **Expand**: For each relevant result, get the full context:
    - **Primary**: `__INSTALL_DIR__/bin/memsearch-mini expand <chunk_id> --json` returns the full markdown section.
@@ -21,6 +22,7 @@ Memory lives in one place per project: `.memsearch-mini/memory/*.md` markdown jo
 
 4. **Deep drill (optional)**: If an expanded chunk contains a rollout anchor (an HTML comment with session/rollout info) and the original conversation seems critical:
    - Run `__INSTALL_DIR__/bin/memsearch-mini transcript <rollout_path>` to retrieve the original conversation turns, including tool calls.
+   - `transcript not found` means Codex already deleted the rollout: the journal entry is all that is left.
    - If the command reports an unrecognized format, read the referenced file directly and locate the conversation by the session identifier from the anchor.
 
 5. **Return results**: Output a curated summary of the most relevant memories. Be concise — only include information that is genuinely useful for the user's current question.

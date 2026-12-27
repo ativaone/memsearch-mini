@@ -231,7 +231,7 @@ def test_search_json_uses_the_documented_key_order(project) -> None:
 
     assert payload, "the fixture journals must produce at least one hit"
     assert list(payload[0]) == ["content", "source", "heading", "heading_level",
-                                "start_line", "end_line", "chunk_id", "score"]  # fmt: skip
+                                "start_line", "end_line", "chunk_id", "score", "similarity"]  # fmt: skip
     assert 0.0 < payload[0]["score"] <= 1.0
 
 
@@ -412,6 +412,7 @@ def test_transcript_selects_a_turn_with_context(tmp_path) -> None:
     assert [turn["uuid"] for turn in payload] == ["u-one", "a-one"]  # the prompt and its answer
     assert payload[0]["role"] == "user"
     assert payload[0]["tools"] == []
+    assert payload[1]["tools"][0]["output"] == "3.37.2"
 
 
 def test_transcript_exits_three_on_an_unknown_format(tmp_path) -> None:
@@ -520,3 +521,125 @@ def test_search_and_expand_keep_non_ascii_content(project) -> None:
     assert "Amyloid-β" in hit["content"]
     assert "非拉丁字符" in payload["content"]
     assert "非拉丁字符" in run("expand", hit["chunk_id"]).stdout
+
+
+# -- search when something is missing ----------------------------------------------
+
+
+def test_search_falls_back_to_keywords_when_the_query_cannot_be_embedded(project, monkeypatch) -> None:
+    run("index")
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionError("vendor message with sk-secret")
+
+    monkeypatch.setattr(cli_module, "_embedder_for", unreachable)
+    result = run("search", "SQLite FTS5", "--json")
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert "Edgar chose SQLite with FTS5" in payload[0]["content"]
+    assert payload[0]["similarity"] is None
+    assert "could not embed the query (ConnectionError); keyword matches only" in result.stderr
+    assert "sk-secret" not in result.stderr
+
+
+def test_search_without_either_half_fails_with_the_reason(project, monkeypatch) -> None:
+    run("index")
+    monkeypatch.setenv("MEMSEARCH_MINI_NO_FTS", "1")
+
+    def missing(*args, **kwargs):
+        raise ValueError("OPENROUTER_API_KEY not set")
+
+    monkeypatch.setattr(cli_module, "_embedder_for", missing)
+    result = run("search", "SQLite")
+
+    assert result.exit_code == 1
+    assert "OPENROUTER_API_KEY not set" in result.stderr
+
+
+def test_a_key_never_travels_to_another_vendor(monkeypatch) -> None:
+    """While the index is still the old provider's, the new provider's key and endpoint stay home."""
+    from memsearch_mini import config, embeddings
+
+    seen: list[dict] = []
+    monkeypatch.setattr(embeddings, "get_provider", lambda name, **kwargs: seen.append({"name": name, **kwargs}))
+    cfg = config.Config()
+    cfg.embedding.provider, cfg.embedding.api_key, cfg.embedding.base_url = "openrouter", "router-key", "https://r.test"
+
+    cli_module._embedder_for(cfg, provider="openai", model="text-embedding-3-small")
+    cli_module._embedder_for(cfg, provider="openrouter", model="m")
+    cli_module._embedder_for(cfg)
+
+    assert [(call["name"], call["api_key"], call["base_url"]) for call in seen] == [
+        ("openai", None, None),
+        ("openrouter", "router-key", "https://r.test"),
+        ("openrouter", "router-key", "https://r.test"),
+    ]
+
+
+def test_queries_never_create_an_index(wired) -> None:
+    """Asked from the wrong directory, a search must say so instead of leaving an empty index there."""
+    search = run("search", "anything", "--json")
+
+    assert (search.exit_code, search.stdout.strip()) == (0, "[]")
+    assert f"no index at {wired / '.memsearch-mini' / 'index.db'}" in search.stderr
+    assert run("expand", "deadbeefdeadbeef").exit_code == 1
+    assert "Chunks: 0" in run("stats").stdout
+    assert run("reset", "--yes").exit_code == 0
+    assert not (wired / ".memsearch-mini").exists()
+
+
+def test_project_option_wins_over_the_current_directory(project, tmp_path_factory, monkeypatch) -> None:
+    run("index")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR")
+    monkeypatch.chdir(elsewhere)
+
+    assert json.loads(run("search", "SQLite", "--json").stdout) == []
+    assert json.loads(run("search", "SQLite", "--json", "--project", "").stdout) == []  # an unset variable
+    hit = json.loads(run("search", "SQLite", "--json", "--project", str(project)).stdout)[0]
+    assert run("expand", hit["chunk_id"], "--project", str(project)).exit_code == 0
+    assert list(elsewhere.iterdir()) == []
+
+
+# -- search results ------------------------------------------------------------------
+
+
+def test_each_turn_takes_a_single_result(wired) -> None:
+    """Old journals hold one turn many times over; it must not crowd the other turns out."""
+    memory = wired / ".memsearch-mini" / "memory"
+    memory.mkdir(parents=True)
+    anchor = "<!-- session:s turn:{} transcript:/tmp/s.jsonl -->"
+    repeated = "".join(
+        f"### 10:{i:02d}\n{anchor.format('same')}\n- wombat review, pass {i}: wombat wombat.\n\n" for i in range(9)
+    )
+    long_entry = f"### 11:00\n{anchor.format('long')}\n" + "- wombat habitat notes, one more line.\n" * 60
+    other = f"\n### 12:00\n{anchor.format('other')}\n- A single mention of the wombat.\n"
+    (memory / "2026-09-10.md").write_text(f"## Session 10:00\n\n{repeated}{long_entry}{other}", encoding="utf-8")
+    run("index")
+
+    hits = hits_for("wombat", top_k=5)
+
+    assert len(hits) == 3
+    assert sorted(hit["heading"][:2] for hit in hits) == ["10", "11", "12"]
+
+
+def test_search_reports_the_cosine_similarity(project, fake_embedder) -> None:
+    run("index")
+    hit = chunk_containing("embedding provider defaults")
+    from memsearch_mini.chunker import clean_content_for_embedding
+
+    exact = next(h for h in hits_for(clean_content_for_embedding(hit["content"])) if h["chunk_id"] == hit["chunk_id"])
+
+    assert exact["similarity"] == 1.0
+    assert "similarity: " in run("search", "SQLite").stdout
+
+
+def test_transcript_says_when_the_turn_is_not_there(tmp_path) -> None:
+    path = tmp_path / "session.jsonl"
+    path.write_text("\n".join(json.dumps(entry) for entry in CLAUDE_TRANSCRIPT) + "\n", encoding="utf-8")
+
+    result = run("transcript", str(path), "--turn", "nowhere")
+
+    assert result.exit_code == 0
+    assert "turn nowhere is not in this transcript" in result.stderr

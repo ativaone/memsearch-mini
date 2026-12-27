@@ -28,7 +28,6 @@ HOOKS_JSON = REPO / "hooks" / "hooks.json"
 CLAUDE_SKILL = REPO / "skills" / "memory-recall" / "SKILL.md"
 CODEX_SKILL = REPO / "codex" / "skills" / "memory-recall" / "SKILL.md"
 LAUNCHERS = ("session-start.sh", "user-prompt-submit.sh", "stop.sh")
-RECALL_HINT = "[memsearch-mini] Recall available if needed"
 
 EXPECTED_HOOKS = {
     "SessionStart": ("session-start.sh", 10, False),
@@ -188,10 +187,12 @@ def test_detached_child_redirects_all_three_fds() -> None:
     assert '</dev/null >>"$SYNC_LOG" 2>&1 &' in text
 
 
-def test_capability_hint_string_is_shared_by_hook_and_skill() -> None:
-    assert RECALL_HINT in (REPO / "hooks" / "user-prompt-submit.sh").read_text(encoding="utf-8")
-    assert RECALL_HINT in CLAUDE_SKILL.read_text(encoding="utf-8")
-    assert RECALL_HINT in CODEX_SKILL.read_text(encoding="utf-8")
+def test_recall_hint_names_the_skill() -> None:
+    """The hint is the only per-prompt nudge: it must say what to run, not that something exists."""
+    hint = (REPO / "hooks" / "user-prompt-submit.sh").read_text(encoding="utf-8")
+
+    for skill in (CLAUDE_SKILL, CODEX_SKILL):
+        assert f"run the {_frontmatter(skill)['name']} skill" in hint
 
 
 # --- skills -------------------------------------------------------------------
@@ -202,8 +203,9 @@ def test_claude_skill_frontmatter() -> None:
 
     assert fields["name"] == "memory-recall"
     assert fields["context"] == "fork"
+    assert fields["background"] == "false"  # the default: the answer would be written without the memories
     assert fields["allowed-tools"] == "Bash"
-    assert RECALL_HINT in fields["description"]
+    assert len(fields["description"]) < 1536  # Claude Code cuts the listing there
 
 
 def test_codex_skill_frontmatter_has_name_and_description_only() -> None:
@@ -217,9 +219,10 @@ def test_skills_share_the_same_description() -> None:
 def test_claude_skill_calls_the_checkout_cli() -> None:
     text = CLAUDE_SKILL.read_text(encoding="utf-8")
 
-    assert '${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini search "<query>" -k 5 --json' in text
-    assert "${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini expand <chunk_id> --json" in text
-    assert "${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini transcript <path> --turn <uuid> --context 3" in text
+    project = '--project "${CLAUDE_PROJECT_DIR}"'  # the shell may have moved to another repository
+    assert f'${{CLAUDE_PLUGIN_ROOT}}/bin/memsearch-mini search "<query>" -k 5 --json {project}' in text
+    assert f"${{CLAUDE_PLUGIN_ROOT}}/bin/memsearch-mini expand <chunk_id> --json {project}" in text
+    assert "${CLAUDE_PLUGIN_ROOT}/bin/memsearch-mini transcript <path> --turn <uuid>`" in text
     assert "No relevant memories found." in text
 
 

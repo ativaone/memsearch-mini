@@ -172,4 +172,4 @@ fi
 echo ""
 echo "Project journals are never touched: <project>/.memsearch-mini/memory/*.md stays."
 echo "To drop one project's derived index:"
-echo "  rm -f <project>/.memsearch-mini/index.db <project>/.memsearch-mini/index.db-wal <project>/.memsearch-mini/index.db-shm <project>/.memsearch-mini/index.lock"
+echo "  rm -f <project>/.memsearch-mini/index.db <project>/.memsearch-mini/index.db-wal <project>/.memsearch-mini/index.db-shm <project>/.memsearch-mini/index.lock <project>/.memsearch-mini/journal.lock"

@@ -37,7 +37,11 @@ REPO = Path(__file__).resolve().parents[1]
 
 UV_MISSING = "[memsearch-mini] uv not found on PATH"
 INSTALLING = "[memsearch-mini] installing runtime in the background"
-RECALL_HINT = "[memsearch-mini] Recall available if needed"
+RECALL_HINT = (
+    "[memsearch-mini] Past sessions of this project are searchable. If this request refers to earlier work, "
+    "a past decision or its reason, a recurring problem, or something not in this conversation, "
+    "run the memory-recall skill before answering."
+)
 
 # Fake uv. Logs every invocation, then emulates the two subcommands the plugin
 # shell uses: `uv sync` materialises the fake CLI inside the environment,

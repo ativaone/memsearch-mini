@@ -24,6 +24,10 @@ from . import config, hooks
 # Journal anchors: Claude Code writes turn: and transcript:, Codex only rollout:.
 _ANCHOR = re.compile(r"<!--\s*session:(?P<session>\S+)(?:\s+turn:(?P<turn>\S+))?"
                      r"\s+(?P<kind>transcript|rollout):(?P<path>\S+)\s*-->")  # fmt: skip
+_TURN_HEADING = re.compile(r"^\d\d:\d\d$")  # a journal entry: "### HH:MM"
+_EMBED_TIMEOUT = 30.0  # seconds a search waits for the query's embedding before going on without it
+_project_option = click.option("--project", default="", metavar="DIR",
+                               help="Project whose memory to use, instead of the current directory's.")  # fmt: skip
 
 
 def _configure_cli_streams() -> None:
@@ -46,24 +50,81 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
-def _locations() -> tuple[Path, Path]:
-    """``(.memsearch-mini directory, index database)`` for the current project."""
-    mdir = hooks.memsearch_mini_dir(hooks.resolve_project_dir({}))
+def _locations(project: str = "") -> tuple[Path, Path]:
+    """``(.memsearch-mini directory, index database)`` for *project*, or for the current one."""
+    mdir = hooks.memsearch_mini_dir(hooks.resolve_project_dir({}, explicit=project))
     return mdir, mdir / "index.db"
 
 
 def _embedder_for(cfg: config.Config, provider: str = "", model: str = "") -> Any:
     """Build the embedder — the single seam between the CLI and a real model.
-    *provider*/*model* come from the index's identity, so search survives a config change."""
+    *provider*/*model* come from the index's identity, so search survives a config change.
+    The configured key and endpoint belong to the configured provider: while the index is still
+    another vendor's they stay out of it, and that vendor's environment variable is used."""
     from .embeddings import get_provider
 
+    configured = not provider or provider == cfg.embedding.provider
     return get_provider(
         provider or cfg.embedding.provider,
         model=(model or cfg.embedding.model) or None,
         batch_size=cfg.embedding.batch_size,
-        base_url=cfg.embedding.base_url or None,
-        api_key=cfg.embedding.api_key or None,
+        base_url=(configured and cfg.embedding.base_url) or None,
+        api_key=(configured and cfg.embedding.api_key) or None,
     )
+
+
+def _query_vector(cfg: config.Config, store: Any, query: str) -> list[float]:
+    """The query's embedding, or ``[]`` with the reason on stderr.
+
+    The keyword half of the index needs no model, key or network, so a provider that cannot be
+    reached costs the search its semantic half and not the whole answer.
+    """
+    import asyncio
+
+    try:
+        embedder = _embedder_for(cfg, provider=store.provider, model=store.model)
+        return asyncio.run(asyncio.wait_for(embedder.embed([query]), _EMBED_TIMEOUT))[0]
+    except Exception as exc:
+        # Only messages this package words itself are shown: a vendor's may echo the key.
+        detail = f": {exc}" if isinstance(exc, (ImportError, ValueError)) else ""
+        problem = f"{store.provider} could not embed the query ({type(exc).__name__}{detail})"
+        if not store.fts_enabled:
+            _fail(f"Error: {problem}")
+        click.echo(f"[memsearch-mini] {problem}; keyword matches only", err=True)
+        return []
+
+
+def _one_per_turn(hits: list[Any]) -> list[Any]:
+    """Keep the best hit of each journaled turn; ``expand`` shows the rest of it anyway.
+
+    A long entry is several chunks, and journals written before entries were replaced in place
+    hold the same turn many times over: either way one turn could fill every result.
+    """
+    from .scanner import read_utf8_text_replace
+
+    files: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    kept: list[Any] = []
+    for hit in hits:
+        key = hit.chunk_id
+        # Chunks merged by chunking.min_chunk_size span several turns and stand for themselves.
+        if hit.heading_level == 3 and _TURN_HEADING.match(hit.heading) and len(_ANCHOR.findall(hit.content)) < 2:
+            if hit.source not in files:
+                try:
+                    files[hit.source] = read_utf8_text_replace(hit.source).splitlines()
+                except OSError:
+                    files[hit.source] = []
+            lines = files[hit.source]
+            start = min(hit.start_line, len(lines)) - 1
+            while start >= 0 and lines[start] != f"### {hit.heading}":
+                start -= 1
+            if start >= 0:
+                anchor = _ANCHOR.search("\n".join(lines[start : start + 2]))
+                key = (anchor and anchor["turn"]) or f"{hit.source}:{start}"
+        if key not in seen:
+            seen.add(key)
+            kept.append(hit)
+    return kept
 
 
 @contextmanager
@@ -128,22 +189,26 @@ def index(paths: tuple[str, ...], force: bool, skip_if_locked: bool) -> None:
 @click.argument("query")
 @click.option("--top-k", "-k", default=5, type=int, help="Number of results.")
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
-def search(query: str, top_k: int, json_output: bool) -> None:
+@_project_option
+def search(query: str, top_k: int, json_output: bool, project: str) -> None:
     """Search the index for QUERY."""
-    import asyncio
-
     from .store import Store, StoreError
 
-    _mdir, db = _locations()
+    _mdir, db = _locations(project)
     cfg = config.load()
+    empty = "[]" if json_output else "No results (index is empty)"
+    if not db.is_file():  # opening it would create one, and an empty answer would look like "no memories"
+        click.echo(f"[memsearch-mini] no index at {db}: is this the project the session was started in?", err=True)
+        click.echo(empty)
+        return
     try:
         with Store.open(db) as store:
             if store.count() == 0:
-                click.echo("[]" if json_output else "No results (index is empty)")
+                click.echo(empty)
                 return
-            embedder = _embedder_for(cfg, provider=store.provider, model=store.model)
-            vector = asyncio.run(embedder.embed([query]))[0]
-            hits = store.search(vector, query, top_k=top_k)
+            # Several hits can belong to one turn, so ask for more than will be shown.
+            hits = store.search(_query_vector(cfg, store, query), query, top_k=4 * top_k)
+        hits = _one_per_turn(hits)[: max(top_k, 0)]
     except StoreError as exc:
         _fail(f"Error: {exc}")
     if json_output:
@@ -156,19 +221,23 @@ def search(query: str, top_k: int, json_output: bool) -> None:
         if len(body) > 500:  # a long chunk is shown in full by 'expand'
             body = f"{body[:500]}\n  ... [truncated, run 'memsearch-mini expand {hit.chunk_id}' for full content]"
         heading = f"Heading: {hit.heading}\n" if hit.heading else ""
-        click.echo(f"\n--- Result {position} (score: {hit.score:.4f}) ---\nSource: {hit.source}\n{heading}{body}")
+        measure = f"score: {hit.score:.4f}" + ("" if hit.similarity is None else f", similarity: {hit.similarity:.2f}")
+        click.echo(f"\n--- Result {position} ({measure}) ---\nSource: {hit.source}\n{heading}{body}")
 
 
 @cli.command()
 @click.argument("chunk_id")
 @click.option("--lines", "-n", default=None, type=int, help="Show N lines around the chunk instead of its section.")
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
-def expand(chunk_id: str, lines: int | None, json_output: bool) -> None:
+@_project_option
+def expand(chunk_id: str, lines: int | None, json_output: bool, project: str) -> None:
     """Show the full journal section around CHUNK_ID."""
     from .scanner import read_utf8_text_replace
     from .store import Store, StoreError
 
-    _mdir, db = _locations()
+    _mdir, db = _locations(project)
+    if not db.is_file():
+        _fail(f"Error: no index at {db}")
     try:
         with Store.open(db) as store:
             hit = store.get_by_chunk_id(chunk_id)
@@ -239,7 +308,7 @@ def _extract_section(all_lines: list[str], start_line: int, heading_level: int) 
 @cli.command("transcript")
 @click.argument("path", type=click.Path())
 @click.option("--turn", "-t", default=None, help="Target turn id (prefix match); shows surrounding context.")
-@click.option("--context", "-c", default=3, type=int, help="Turns of context to show before/after --turn.")
+@click.option("--context", "-c", default=0, type=int, help="Whole turns to show before and after --turn.")
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
 def transcript_cmd(path: str, turn: str | None, context: int, json_output: bool) -> None:
     """Show the original conversation turns, with tool calls, from a transcript.
@@ -253,7 +322,9 @@ def transcript_cmd(path: str, turn: str | None, context: int, json_output: bool)
         raise SystemExit(3) from None
     except OSError as exc:
         _fail(f"Error: {exc}")
-    turns = transcript_mod.select_turns(turns, turn, context)
+    if turn and not any(t.uuid.startswith(turn) for t in turns):
+        click.echo(f"[memsearch-mini] turn {turn} is not in this transcript; showing all of it", err=True)
+    turns = transcript_mod.select_turns(turns, turn, max(context, 0))
     if not json_output:
         click.echo(transcript_mod.format_turns(turns))
         return
@@ -313,10 +384,12 @@ def stats() -> None:
 
     mdir, db = _locations()
     cfg = config.load()
+    count, sources, last, provider, model, dimension = 0, 0, None, "", "", 0
     try:
-        with Store.open(db) as store:
-            count, sources, last = store.count(), len(store.sources()), store.last_index_at()
-            provider, model, dimension = store.provider, store.model, store.dimension
+        if db.is_file():
+            with Store.open(db) as store:
+                count, sources, last = store.count(), len(store.sources()), store.last_index_at()
+                provider, model, dimension = store.provider, store.model, store.dimension
     except StoreError as exc:
         _fail(f"Error: {exc}")
     embedding = f"{provider or cfg.embedding.provider}/{model or cfg.effective_model()} (dimension {dimension})"
@@ -333,8 +406,9 @@ def reset() -> None:
 
     _mdir, db = _locations()
     try:
-        with Store.open(db) as store:
-            store.reset()
+        if db.is_file():
+            with Store.open(db) as store:
+                store.reset()
     except StoreError as exc:
         _fail(f"Error: {exc}")
     click.echo("Index cleared")
