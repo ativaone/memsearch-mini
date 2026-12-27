@@ -1,181 +1,615 @@
 # memsearch-mini
 
-> ### About this fork
->
-> memsearch-mini is a reduced fork of [zilliztech/memsearch](https://github.com/zilliztech/memsearch)
-> (MIT). Upstream is a cross-platform memory system for five agent hosts, with a public Python API,
-> a Milvus backend that can point at a local file, a server or Zilliz Cloud, and a stack of optional
-> subsystems on top. This fork keeps one job — persistent memory for **Claude Code and Codex** on a
-> single machine — and deletes everything that only existed to support the rest.
->
-> - **Two hosts only.** The OpenCode, OpenClaw and DeepSeek Harness plugins are gone.
-> - **SQLite + numpy instead of Milvus.** No server, no Zilliz Cloud, no orphaned `milvus_lite`
->   processes, and no collections: one `index.db` per project, derived from the markdown.
-> - **No public Python API.** The package exists to back the CLI the hooks call.
-> - **No background maintenance** (`PROJECT.md` / `USER.md`), no memory-to-skill distillation, no LLM
->   compaction of chunks, no cross-encoder reranker, no file watcher.
-> - **The bash hooks are thin launchers.** They check the kill switch and the runtime, then hand
->   stdin to Python; all logic lives in `src/memsearch_mini/hooks.py` and `capture.py`.
-> - **The CLI runs from this checkout via `uv run`**, not from a package installed from PyPI, so the
->   hooks and the CLI they call can never come from different installs.
-> - **Uninstalling leaves nothing behind.** Upstream's hooks installed `uv` for you with
->   `curl -LsSf https://astral.sh/uv/install.sh | sh`, ran the CLI as
->   `uvx --from "memsearch[onnx]" memsearch` (which warms uv's cache with the PyPI package), and let
->   the ONNX model download into the global Hugging Face cache. Uninstalling the plugin removed none
->   of that.
-> - This fork installs no tools on your behalf — `uv` is a documented prerequisite — and points the
->   runtime, the uv cache, any downloaded interpreter and the model cache at `~/.memsearch-mini`.
->   Removing the plugin and that one directory removes everything.
->
-> Everything that survived — the journal format, the chunker, the embedding providers, the
-> progressive-disclosure recall skill — is upstream's work, kept under the same MIT license.
+**Persistent memory for Claude Code and Codex.**
 
-Your agent forgets everything when the session ends. memsearch-mini writes each turn down as
-markdown, indexes it locally, and hands the relevant parts back the next time they matter.
+Your agent forgets everything when a session ends. memsearch-mini writes down what happened in each
+turn, in plain markdown inside your project, and lets the agent search those notes later.
+
+You ask *"what did we decide about the retry budget?"* and the agent answers from last month's session,
+because this was saved at the time:
+
+```markdown
+### 14:32
+- User asked how the retry budget interacts with the circuit breaker
+- Claude Code read src/http/retry.py and found the budget is per-host, not per-request
+```
+
+## Contents
+
+**Using it**
+· [What it does](#what-it-does)
+· [Install on Claude Code](#install-on-claude-code)
+· [Install on Codex](#install-on-codex)
+· [Everyday use](#everyday-use)
+· [Upgrade](#upgrade)
+· [Uninstall](#uninstall)
+
+**Adjusting it**
+· [Configuration](#configuration)
+· [Summaries](#summaries)
+· [Search and embeddings](#search-and-embeddings)
+· [Environment variables](#environment-variables)
+· [Commands](#commands)
+· [Troubleshooting](#troubleshooting)
+· [Running under a sandbox](#running-under-a-sandbox)
+
+**Understanding it**
+· [How it works](#how-it-works)
+· [About this fork](#about-this-fork)
+· [Migrating from upstream memsearch](#migrating-from-upstream-memsearch)
+· [Development](#development)
+· [License](#license)
+
+---
 
 ## What it does
 
-- **Every session starts with context.** SessionStart prints an index status line, injects the most
-  recent journal entries into the conversation, and kicks off a background reindex when the index is
-  missing or older than the journals.
-- **Every turn is written down.** The Stop hook extracts the last exchange, has `claude -p` (or
-  `codex exec`, or a vendor API with `[summarize] mode = "api"`) rewrite it as third-person bullets,
-  and appends it to `.memsearch-mini/memory/YYYY-MM-DD.md`.
-- **Recall is a skill, not an injection.** `memory-recall` runs in a forked subagent that searches,
-  expands the promising hits, and can drill into the original transcript — the main conversation
-  only sees the curated answer.
-- **One SQLite index per project**, holding chunks, embeddings and an FTS5 keyword index. It is
-  derived: delete it and the next index run rebuilds it from the markdown.
-- **Nothing leaves the machine** with the default `onnx` provider: embeddings are computed locally by
-  onnxruntime. Only the summarizer talks to a network: the agent CLI you already run, or — with
-  `[summarize] mode = "api"` — the vendor endpoint you configured for it. It receives the text of the
-  turn plus one short line per command run and file edited, never a tool's output; what looks like
-  a credential in a command line is redacted first, on a best-effort basis.
+1. **It takes notes.** When a turn ends, the conversation is summarized into a few bullets and saved to
+   `.memsearch-mini/memory/YYYY-MM-DD.md` in your project. These daily files are called *journals*.
+2. **It gives each session a head start.** A new session begins with the most recent notes already in
+   context.
+3. **It remembers on demand.** When a question refers to the past, the agent runs the `memory-recall`
+   skill. The skill searches the notes, opens the promising ones and, if needed, goes back to the
+   original conversation. On Claude Code this happens in a separate subagent, so your main conversation
+   only receives the answer.
 
-## Requirements
+The journals are the source of truth: you can read, edit and version them. The search index beside them
+is derived from the journals and can be rebuilt at any time.
 
-- **[uv](https://docs.astral.sh/uv/)** — the plugin runs its CLI through `uv run`. It is a
-  prerequisite and is never installed for you. Hooks look for it on `PATH` plus `~/.local/bin`,
-  `~/bin`, `/usr/local/bin` and `/opt/homebrew/bin`. No system Python is required: uv resolves the
-  interpreter.
-- **`git`** — the project root is `git rev-parse --show-toplevel` when the working directory is in a
-  repository.
-- **`claude` and/or `codex`** — whichever host you use also does the summarizing, unless
-  `[summarize] mode = "api"` sends the turn to a vendor API instead.
-- **Disk** — the first index downloads the ONNX embedding model (`gpahal/bge-m3-onnx-int8`, several
-  hundred MB) into `~/.memsearch-mini/models/`, plus roughly 90 MB of wheels in the runtime environment
-  under `~/.memsearch-mini/venvs/`.
-- **POSIX** (Linux, macOS, WSL): the hooks rely on `select` on a pipe and detached process groups.
+### Where your data goes
 
-## Install — Claude Code
+| Step | By default | If you change the settings |
+|---|---|---|
+| Writing a summary | The CLI you already use: `claude -p` or `codex exec` | With `[summarize] mode = "api"`, the vendor you choose |
+| Indexing and searching | Nowhere: it runs on your machine (`onnx`) | With a hosted embedding provider, your notes and your searches go to that vendor |
+
+The summarizer receives the text of the turn plus one short line per command run and file edited. It
+never receives a tool's output. Anything that looks like a credential in a command line is redacted
+first, on a best-effort basis.
+
+---
+
+## Install on Claude Code
+
+### Before you start
+
+| You need | Why |
+|---|---|
+| Linux, macOS or WSL | The hooks rely on POSIX features (`select` on a pipe, detached process groups). |
+| [uv](https://docs.astral.sh/uv/) | Runs the plugin and provides Python, so no system Python is needed. It is never installed for you. |
+| `git` | Finds the root of your project. |
+| `claude` and/or `codex` | Besides hosting the plugin, it writes the summaries by default. |
+| Disk space | About 90 MB of packages, plus several hundred MB for the local embedding model (`gpahal/bge-m3-onnx-int8`). |
+
+*Using a sandbox (the `sandbox` block of `settings.json`, or a wrapper such as bubblewrap)? Read
+[Running under a sandbox](#running-under-a-sandbox) before the first session.*
+
+### 1. Install the plugin
+
+Inside Claude Code:
 
 ```
 /plugin marketplace add ativaone/memsearch-mini
 /plugin install memsearch-mini@ativaone
 ```
 
-Installing registers the hooks but does not build the runtime. Quit Claude Code and run, from the
-project directory:
+### 2. Prepare it
+
+Quit Claude Code and run this **from your project directory**:
 
 ```bash
 "$(ls -d ~/.claude/plugins/cache/ativaone/memsearch-mini/*/ | sort -V | tail -n 1)bin/memsearch-mini" index
 ```
 
-It installs the runtime under `~/.memsearch-mini/venvs/`, downloads the embedding model (`onnx`, the
-default) or checks the API key (cloud providers), and creates the empty index, all in the foreground.
-The `$(…)` picks the newest version in the cache — the copy the hooks themselves run from, printed as
-`installPath` by `claude plugin list --json`. A bare `*/` glob is not enough: the cache keeps older
-versions around for a while after each update, so `*` would expand to several launchers and the
-shell would run the oldest one with the others as its arguments. Runtimes are keyed by plugin path,
-so don't use the launcher in the clone under `~/.claude/plugins/marketplaces/`: it builds a second
-runtime the hooks never use, and the next session still installs the real one in the background.
-Want a provider other than `onnx`? Write `~/.memsearch-mini/config.toml` before this step (see
-[Configuration](#configuration)). The command resolves `.memsearch-mini` from the git root of the
-current directory, so run it inside the project. Open Claude Code again: the first line is
+It installs the packages, downloads the embedding model (or checks your API key, for a cloud provider)
+and creates an empty index. To use a provider other than the default `onnx`, write
+`~/.memsearch-mini/config.toml` [first](#configuration).
+
+<details>
+<summary>Why such a long command? And what if I skip it?</summary>
+
+**The long path.** Claude Code keeps each plugin version in its own directory, and older ones stay for a
+while after an update. The `$(…)` part picks the newest, which is the copy the hooks run from (the
+`installPath` shown by `claude plugin list --json`). A bare `*/` would expand to several launchers and
+run the oldest one, with the others as its arguments.
+
+**Don't use the clone under `~/.claude/plugins/marketplaces/`.** It would prepare a second environment
+that the hooks never use.
+
+**If you skip this step**, the plugin prepares itself in the background. The next session shows
+`[memsearch-mini] installing runtime in the background — memory available from the next session`, and
+that session is not recorded: a 90 MB download does not belong inside a hook's time limit. When the
+packages are ready, the model download and the first index start by themselves.
+
+</details>
+
+### 3. Open Claude Code again
+
+The first line confirms that it is working, and every turn from now on is recorded:
 
 ```
 [memsearch-mini v…] embedding: onnx/gpahal/bge-m3-onnx-int8 | index: 0 chunks … | memory: <dir>
 ```
 
-and every turn from then on is captured.
+### 4. Suggested: keep the memory out of git
 
-Skipped the step? The plugin bootstraps itself. The next SessionStart prints
-`[memsearch-mini] installing runtime in the background — memory available from the next session`, a
-detached `uv sync` builds the runtime (logging to the `.log` file beside it) and then runs the
-SessionStart hook once, so the model download and the first index start right away. Until the
-runtime is ready, the Stop and UserPromptSubmit hooks print `{}` and do nothing — that session is
-not captured, on purpose, because a 90 MB download does not belong inside a hook timeout. Under a
-sandbox that kills background children, prefer the foreground step; see [Sandbox](#sandbox).
-
-For local development, point Claude Code at a working tree instead of the marketplace:
+The plugin creates a `.memsearch-mini/` directory in every project you open, and it does not touch your
+`.gitignore`. To ignore that directory in all your repositories at once:
 
 ```bash
-claude --plugin-dir /path/to/memsearch-mini
+mkdir -p ~/.config/git && echo '.memsearch-mini/' >> ~/.config/git/ignore
 ```
 
-*Running Claude Code under a sandbox (the `sandbox` block of `settings.json`, a bubblewrap wrapper)?
-See [Sandbox](#sandbox) before the first session.*
+- If you already have a global ignore file (`git config --global core.excludesFile` prints one), add the
+  line to that file instead: git reads only one of them.
+- If the directory was already committed somewhere, stop tracking it with
+  `git rm -r --cached .memsearch-mini`. Your notes stay on disk.
 
-## Install — Codex
+**Would you rather share the journals with your team?** Add this to the project's `.gitignore`. It
+versions the notes and ignores the rest, even for someone who ran the command above:
+
+```gitignore
+!.memsearch-mini/
+.memsearch-mini/*
+!.memsearch-mini/memory/
+```
+
+### 5. Optional: choose which projects have memory
+
+Installed this way, the plugin is active in **every** project on the machine. To turn it off in one of
+them, run inside it:
+
+```bash
+claude plugin disable memsearch-mini@ativaone --scope local
+```
+
+Or do the opposite, and turn it on only where you want it:
+
+```bash
+claude plugin disable memsearch-mini@ativaone --scope user
+claude plugin enable memsearch-mini@ativaone --scope local    # inside each chosen project
+```
+
+---
+
+## Install on Codex
 
 ```bash
 git clone https://github.com/ativaone/memsearch-mini.git
 bash memsearch-mini/codex/install.sh
 ```
 
-The installer runs five steps: it checks for `uv`; runs a blocking `bin/memsearch-mini --sync`; copies
-`codex/skills/memory-recall` to `~/.agents/skills/memory-recall`; backs up `~/.codex/hooks.json` to
-`~/.codex/hooks.json.bak` and merges in three entries (SessionStart 10 s, UserPromptSubmit 5 s,
-Stop 30 s); sets `hooks = true` under `[features]` in `~/.codex/config.toml`, backing that file up to
-`config.toml.bak` too — or, when the edit would leave the file unparseable, refuses it and asks you to
-set the flag by hand; and marks the scripts executable. Either backup is written only while no `.bak`
-is there yet, so a reinstall never overwrites the pre-plugin copy. Set `MEMSEARCH_MINI_SKIP_SYNC=1` to
-skip the blocking sync and let the first session do it.
+The first index needs network access to download the embedding model. After that, a read-only sandbox is
+enough. Upstream's README recommended running that first session with full access
+(`codex --dangerously-bypass-approvals-and-sandbox`).
 
-The checkout path is baked into both `~/.codex/hooks.json` and the installed skill, so **re-run the
-installer after moving or renaming the clone**. It is idempotent: it strips its own old entries
-(any `/hooks/<script>` command that also ends with the ` codex` argument every entry of ours carries)
-as well as upstream's (`plugins/codex/hooks/<script>`) before writing, and leaves unrelated hooks
-alone.
+**If you move or rename the clone, run the installer again**: its path is written into the Codex
+configuration.
 
-Codex sandboxing: the first index needs network access to download the embedding model. Upstream's
-README recommended running that first session with full access
-(`codex --dangerously-bypass-approvals-and-sandbox`); after the model is cached, a read-only sandbox
-is enough. An outer wrapper around the host (bubblewrap) has its own rules: see [Sandbox](#sandbox).
+<details>
+<summary>What the installer does</summary>
 
-To undo all of this, see [Uninstall](#uninstall).
+1. Checks that `uv` is available.
+2. Prepares the runtime with `bin/memsearch-mini --sync`. Set `MEMSEARCH_MINI_SKIP_SYNC=1` to leave that
+   to the first session.
+3. Copies `codex/skills/memory-recall` to `~/.agents/skills/memory-recall`.
+4. Adds three entries to `~/.codex/hooks.json` (SessionStart 10 s, UserPromptSubmit 5 s, Stop 30 s) and
+   sets `hooks = true` under `[features]` in `~/.codex/config.toml`. If that edit would leave the file
+   unparseable, it refuses and asks you to set the flag by hand.
+5. Marks the scripts as executable.
+
+Both Codex files are backed up first, as `hooks.json.bak` and `config.toml.bak`. A backup is written only
+when there is none yet, so reinstalling never overwrites your original.
+
+It is safe to run more than once. Before writing, it removes its own old entries (any `/hooks/<script>`
+command ending in the ` codex` argument that all of ours carry) and upstream's
+(`plugins/codex/hooks/<script>`). Other hooks are left alone.
+
+</details>
+
+---
+
+## Everyday use
+
+There is nothing to do: notes are taken in the background, and the agent searches them when a question
+refers to the past. These are the things worth knowing.
+
+**Asking about the past.** Ask naturally: *"why did we drop Redis?"*, *"have we seen this error before?"*.
+To force a search, ask for the `memory-recall` skill by name.
+
+**Reading the first line of a session.** It shows the version, the embedding model, the state of the index
+and where the memory is stored. Problems appear there too, such as a missing API key or turns that could
+not be summarized.
+
+**Quitting right after an answer.** It is safe. An interrupted summary is finished the next time you open
+the project. If you want to be sure, `.memsearch-mini/pending/` is empty when everything has been written;
+a status line can watch it as a "still writing" sign.
+
+**Turning it off for a moment.** Start the agent with `MEMSEARCH_MINI_DISABLE=1`.
+
+**Sharing one memory across projects.** Point `MEMSEARCH_MINI_DIR` at a directory, and every project will
+write to the same journals and use the same index.
+
+---
 
 ## Upgrade
 
-Claude Code, from a terminal (or the same two commands as `/plugin …` inside a session):
+### Claude Code
+
+From a terminal (or as `/plugin …` inside a session):
 
 ```bash
 claude plugin marketplace update ativaone
 claude plugin update memsearch-mini@ativaone
 ```
 
-The next session syncs the new version's runtime in the background and reclaims the old one by
-itself after its grace period. To have the runtime ready before that session, sync it in the
-foreground from the freshly installed copy — the same command as the install step, newest cache
-version first:
+The next session prepares the new version in the background and later removes the old one by itself. To
+have it ready beforehand, also run:
 
 ```bash
 "$(ls -d ~/.claude/plugins/cache/ativaone/memsearch-mini/*/ | sort -V | tail -n 1)bin/memsearch-mini" --sync
 ```
 
-Never point that at `~/.claude/plugins/marketplaces/ativaone/`: that clone is what the marketplace
-tracks, not what the hooks run, and a sync there leaves a stray runtime that the automatic sweep
-keeps for as long as the clone exists. If you already did, remove it by hand — each runtime in
-`~/.memsearch-mini/venvs/` has a `<id>.root` sidecar naming the checkout it was built for:
+<details>
+<summary>I ran it from <code>~/.claude/plugins/marketplaces/ativaone/</code> by mistake</summary>
+
+That directory is only what the marketplace tracks, not what the hooks run. Preparing it leaves an extra
+environment that is never cleaned up while the clone exists. Each environment in
+`~/.memsearch-mini/venvs/` has an `<id>.root` file naming the copy it was built for, so you can find and
+remove the stray one:
 
 ```bash
 grep -l marketplaces ~/.memsearch-mini/venvs/*.root | sed 's/\.root$//' | xargs -I{} rm -rf {} {}.root {}.log
 ```
 
-Codex: `git pull` in the checkout is the whole upgrade — the hooks run straight from it; re-run
-`bash codex/install.sh` only after moving the clone.
+</details>
+
+### Codex
+
+Run `git pull` in the clone. The hooks run straight from it, so nothing else is needed.
+
+---
+
+## Uninstall
+
+Uninstalling leaves nothing behind except your journals, which are yours to keep or delete.
+
+**1. Remove the plugin from the agent.**
+
+Claude Code:
+
+```
+/plugin uninstall memsearch-mini@ativaone
+/plugin marketplace remove ativaone
+```
+
+Codex:
+
+```bash
+bash /path/to/memsearch-mini/uninstall.sh
+```
+
+**2. Remove the packages, the model and your settings.**
+
+```bash
+rm -rf ~/.memsearch-mini      # or: bash /path/to/memsearch-mini/uninstall.sh --purge
+```
+
+**3. Delete the clone**, if you made one.
+
+<details>
+<summary>Everything the plugin writes, and what removes it</summary>
+
+| Location | What | Removed by |
+|---|---|---|
+| The plugin's own directory | **Nothing.** It is read-only while running. | `/plugin uninstall`, or deleting the clone |
+| `~/.memsearch-mini/` | Runtime environment, uv cache, downloaded Python, embedding model, `config.toml` | `uninstall.sh --purge`, or `rm -rf ~/.memsearch-mini` |
+| `<project>/.memsearch-mini/memory/*.md` | Your journals, **kept** on purpose | You, by hand |
+| `<project>/.memsearch-mini/index.db`, `index.lock`, `journal.lock` | Index and locks, safe to delete at any time | `rm -f <project>/.memsearch-mini/index.db* <project>/.memsearch-mini/*.lock` |
+| `<project>/.memsearch-mini/pending/` | Turns still being summarized, normally empty | Itself, or `rm -rf` |
+| `~/.codex/hooks.json`, `~/.agents/skills/memory-recall` | Codex integration | `uninstall.sh` |
+| `~/.codex/hooks.json.bak`, `~/.codex/config.toml.bak` | Backups from before the install, **kept** on purpose | You, by hand |
+| `$TMPDIR/memsearch-mini-stop.*.json` | Temporary Codex work files | Itself |
+
+`uninstall.sh` only removes what belongs to memsearch-mini: its own entries in `~/.codex/hooks.json`, and
+the `memory-recall` skill if it is really ours. It leaves `hooks = true` in `~/.codex/config.toml`,
+because other tools may depend on it. It also shows how much space `~/.memsearch-mini` takes and prints
+the two Claude Code commands above.
+
+</details>
+
+---
+
+## Configuration
+
+All settings live in one file, `~/.memsearch-mini/config.toml`. The first session creates it with
+`provider = "onnx"`. You can edit it by hand or use the command line:
+
+```bash
+bin/memsearch-mini config list
+bin/memsearch-mini config get embedding.provider
+bin/memsearch-mini config set embedding.provider openai
+```
+
+> **About `bin/memsearch-mini` in the examples.** It stands for the launcher inside the plugin's directory,
+> and should always be called by its full path:
+>
+> - **Claude Code:** `~/.claude/plugins/cache/ativaone/memsearch-mini/<version>/bin/memsearch-mini`
+> - **Codex:** `<clone>/bin/memsearch-mini`
+
+### Common changes
+
+| I want to… | Set |
+|---|---|
+| Always get notes in one language | `summarize.language` to `pt-BR`, `Portuguese`, … |
+| Use another Claude model for summaries | `claude.summarize_model` to `sonnet`, for example |
+| Summarize through a vendor's API | see [Summaries](#summaries) |
+| Search with a cloud embedding model | see [Search and embeddings](#search-and-embeddings) |
+| Stop recording Claude Code turns | `claude.summarize_enabled` to `false` |
+| Sync journals between two machines | `memory.filename_suffix` to `hostname`, so each one writes its own file |
+
+### All settings and their defaults
+
+```toml
+[embedding]
+provider = "onnx"     # onnx | openai | openrouter | google | voyage | jina | mistral | ollama | local
+model = ""            # "" means the provider's default model
+api_key = ""          # wins over the provider's environment variable when set
+base_url = ""         # OpenAI-compatible endpoints only
+batch_size = 0        # 0 means the provider's own default
+
+[chunking]
+max_chunk_size = 1500 # characters; larger sections are split at paragraph boundaries
+overlap_lines = 2     # lines of context carried into a split chunk
+min_chunk_size = 0    # > 0 merges small consecutive turns up to this size; run index --force after changing
+
+[claude]
+summarize_enabled = true    # false stops recording Claude Code turns
+summarize_model = "haiku"   # passed to `claude -p --model`
+
+[codex]
+summarize_enabled = true
+summarize_model = "gpt-6-luna"   # passed to `codex exec -m`
+
+[summarize]
+mode = "harness"      # harness: the agent CLI you already have; api: the vendor's API over HTTPS
+provider = "openai"   # api mode only: openai | anthropic | google | openrouter
+model = ""            # api mode only, and required there
+api_key = ""          # wins over the provider's environment variable when set
+base_url = ""         # "" means the vendor's public endpoint
+language = ""         # "" follows your language; "pt-BR" fixes it
+
+[prompts]
+summarize = ""        # path to your own prompt; {{AGENT_NAME}} and {{LANGUAGE_RULE}} are replaced
+
+[memory]
+filename_suffix = ""  # "hostname" writes YYYY-MM-DD-<host>.md
+```
+
+`config set` rejects unknown keys and invalid values.
+
+---
+
+## Summaries
+
+Each turn is rewritten as short third-person notes before it is saved. There are two ways to do it.
+
+### `harness` mode (default)
+
+Uses the CLI you already have, `claude -p` or `codex exec`, on the plan you already pay for. There is
+nothing to configure.
+
+### `api` mode
+
+Calls a vendor directly. Example with Anthropic:
+
+```bash
+bin/memsearch-mini config set summarize.mode api
+bin/memsearch-mini config set summarize.provider anthropic
+bin/memsearch-mini config set summarize.model claude-haiku-5-5
+bin/memsearch-mini config set summarize.api_key <key>
+```
+
+| Provider | Key variable | Endpoint |
+|---|---|---|
+| `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1` + `/chat/completions` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` + `/v1/messages` |
+| `google` | `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com` + `/v1beta/models/<model>:generateContent` |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` + `/chat/completions` |
+
+- **The model is required**, spelled the way that provider spells it. On OpenRouter the name carries the
+  vendor, as in `anthropic/claude-haiku-5.5`.
+- **The key** can come from the config file or from the variable. The file wins, so replace `api_key`
+  when you change provider.
+- **Avoid exporting `ANTHROPIC_API_KEY`.** Claude Code reads that variable too, and may bill your sessions
+  to the key instead of your plan.
+- **`summarize.base_url`** replaces the first part of the endpoint, for OpenAI-compatible gateways. For
+  `openai`, `OPENAI_BASE_URL` works too.
+- **The mode applies to both agents**, Claude Code and Codex.
+
+Api mode only uses Python's standard library, so switching to it installs nothing.
+
+### Choosing the language
+
+By default the notes follow the language you write in. If a project mixes two, fix one with
+`summarize.language`. Half of the search matches words literally, so a journal in a single language is
+easier to search.
+
+### When a summary fails
+
+No turn is lost. It is saved as `- Memory summary unavailable: <reason>;` with a link to the original
+conversation, which `memory-recall` can still open. The next session tells you: an incomplete setup shows
+`WARNING: summarize.model not set — turns recorded without summaries`, and failed turns are counted with
+the reason of the last one.
+
+---
+
+## Search and embeddings
+
+Search combines two methods: **meaning**, through an embedding model, and **exact words**, through a
+keyword index (SQLite FTS5). The provider below is responsible for the first one.
+
+| Provider | Key variable | Default model and notes |
+|---|---|---|
+| `onnx` *(default)* | none | `gpahal/bge-m3-onnx-int8`, on your CPU. Downloaded once. |
+| `openai` | `OPENAI_API_KEY` | `text-embedding-3-small`. `embedding.base_url` or `OPENAI_BASE_URL` reaches compatible endpoints. |
+| `openrouter` | `OPENROUTER_API_KEY` | `openai/text-embedding-3-small`, through `https://openrouter.ai/api/v1` unless `embedding.base_url` is set. Model names carry the vendor. Never reads `OPENAI_API_KEY` or `OPENAI_BASE_URL`. |
+| `google` | `GOOGLE_API_KEY` | `gemini-embedding-001`. Set `GOOGLE_GENAI_USE_VERTEXAI=true` to sign in through Vertex AI. |
+| `voyage` | `VOYAGE_API_KEY` | `voyage-3-lite` |
+| `jina` | `JINA_API_KEY` | `jina-embeddings-v4` |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-embed` |
+| `ollama` | none | `nomic-embed-text`, on a local server. Address from `OLLAMA_HOST` (default `http://localhost:11434`). The dimension is detected. |
+| `local` | none | `all-MiniLM-L6-v2` with sentence-transformers. CUDA, MPS or CPU, detected. |
+
+`embedding.model` selects another model of the same provider. `embedding.api_key` wins over the variable.
+
+### Switching provider or model
+
+1. **New provider: its package is installed by itself.** The next session shows
+   `installing runtime in the background`. To do it right away, run `bin/memsearch-mini --sync`; any other
+   direct command also installs it first.
+2. **The index is rebuilt by itself** the next time it runs, which is after the next recorded turn. To do
+   it now, run `bin/memsearch-mini index`.
+
+Until the rebuild, `search` keeps using the previous provider, with the key from that provider's
+environment variable. The key and address in your config belong to the new provider and are never sent to
+another one.
+
+### When the embedding model cannot be reached
+
+With no key, no network or a vendor outage, search still answers by exact words and says so in a warning.
+
+---
+
+## Environment variables
+
+| Variable | What it does |
+|---|---|
+| `MEMSEARCH_MINI_DISABLE=1` | Turns every hook off. |
+| `MEMSEARCH_MINI_DIR` | Memory directory to use instead of `<project>/.memsearch-mini`. Share it to have one memory for many projects. |
+| `MEMSEARCH_MINI_HOME` | Moves `~/.memsearch-mini` (packages, model, settings) elsewhere. Your notes are not affected. |
+| `MEMSEARCH_MINI_CONFIG` | Moves only the `config.toml` file. |
+| `MEMSEARCH_MINI_MAX_FILE_MB` | Largest journal that is indexed. Default 8. |
+| `MEMSEARCH_MINI_SUMMARY_MAX_CHARS` | Codex only: how much of the conversation the summarizer receives. Default 8000 characters. |
+| `MEMSEARCH_MINI_NO_FTS=1` | Turns the keyword index off and searches by meaning only. |
+| `MEMSEARCH_MINI_SKIP_SYNC=1` | Makes the Codex installer skip the package installation. |
+
+The standard variables `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_PROJECT_ENVIRONMENT` and `HF_HOME` are
+respected if you already export them. `UV_PROJECT_ENVIRONMENT` moves only the runtime environment, with
+its log beside it as `<environment path>.log`.
+
+---
+
+## Commands
+
+Call them through the launcher, as explained in [Configuration](#configuration). A bare `memsearch-mini`
+could run a different version from the one the hooks use.
+
+| Command | What it does |
+|---|---|
+| `search QUERY [-k N] [--json] [--project DIR]` | Searches the notes. Shows at most one result per turn. |
+| `expand CHUNK_ID [--lines N] [--json] [--project DIR]` | Shows the full note a result came from. |
+| `transcript PATH [--turn UUID] [--context N] [--json]` | Shows the original conversation, including tool calls. `--turn` shows one whole turn and `--context` adds N turns on each side. |
+| `index [PATHS]... [--force] [--skip-if-locked]` | Updates the index, by default with this project's journals. `--force` redoes everything. `--skip-if-locked` gives up if another one is running. |
+| `stats` | Shows the size of the index, its provider and model, and when it was last updated. |
+| `reset --yes` | Empties this project's index. The journals are not touched. |
+| `config get KEY` · `config set KEY VALUE` · `config list [--json]` | Reads and writes the settings. |
+| `--sync` | Installs or updates the runtime in the foreground. |
+| `--version` | Shows the version. |
+| `hook …` | Internal, used by the plugin itself. Always prints one JSON object and exits with 0. |
+
+**Reading the search results.** `score` only ranks the results of one search, so the best of five bad
+matches also scores high. `similarity` measures how close a result is to the query. Its scale depends on
+the embedding model: compare it between searches rather than with a fixed threshold.
+
+**Exit codes:** `0` success, `1` error, `2` wrong usage, `3` unrecognized conversation format.
+
+---
+
+## Troubleshooting
+
+### Messages on the first line of the session
+
+| Message | What to do |
+|---|---|
+| `uv not found on PATH — memory disabled` | Install [uv](https://docs.astral.sh/uv/). Besides `PATH`, the hooks look in `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/opt/homebrew/bin`. |
+| `installing runtime in the background`, on **every** session | The installation keeps failing. Run `bin/memsearch-mini --sync` to see the error. |
+| `index: not built yet — building in background`, on **every** session | Indexing keeps failing: no network for the model, a broken provider or a missing key. Run `bin/memsearch-mini index` to see the error, or read `~/.memsearch-mini/index.log`. |
+| `ERROR: <VAR> not set — memory search disabled` | Provide the provider's key, or go back to the local model with `bin/memsearch-mini config set embedding.provider onnx`. |
+| `ERROR: onnxruntime not installed` | The installation is incomplete. Run `bin/memsearch-mini --sync`. |
+| `WARNING: N turn(s) without a summary` | The summarizer is failing, and the last reason follows. Usual causes: an expired key, a rate limit, or a model the vendor retired. |
+
+### Other situations
+
+| Situation | What to do |
+|---|---|
+| Results look old or wrong | `bin/memsearch-mini index --force` rebuilds everything. To start clean, run `bin/memsearch-mini reset --yes` (or delete `index.db`) and index again. |
+| `search` says `no index at …` | The command ran outside the project where the session was started. Pass `--project <dir>`. |
+| A turn is missing from the journal | Look in `<project>/.memsearch-mini/pending/`. A file there is a turn waiting to be recovered, which happens at the next session start or turn end once it is 150 s old. A `.working` suffix means it is being recovered now. |
+| A journal is not indexed | It is larger than 8 MB. Split it, or raise `MEMSEARCH_MINI_MAX_FILE_MB`. The other files are indexed normally. |
+| Codex summaries look cut | Raise `MEMSEARCH_MINI_SUMMARY_MAX_CHARS`. |
+| `this SQLite build has no FTS5 module` | Use a Python whose `sqlite3` includes FTS5, or set `MEMSEARCH_MINI_NO_FTS=1` to search by meaning only. |
+| Your home directory is short on space | Set `MEMSEARCH_MINI_HOME=/somewhere/else`. |
+| Anything else | Read the installation log, `~/.memsearch-mini/venvs/<hash>.log`. Each installation adds a dated header to it. |
+
+---
+
+## Running under a sandbox
+
+You can skip this section if you don't use one. Claude Code can run under two kinds at the same time, and
+each needs to know about `~/.memsearch-mini`.
+
+### Claude Code's own sandbox
+
+This is the `sandbox` block of `settings.json`. It only restricts the Bash tool, which is what the
+`memory-recall` skill uses. The hooks run outside it. Allow writes to the plugin's directory:
+
+```json
+"permissions": { "deny": ["Edit(~/.memsearch-mini/**)"] },
+"sandbox": { "filesystem": { "allowWrite": ["~/.memsearch-mini/"] } }
+```
+
+- **Why writing is needed:** `uv run` refuses to start when its cache is read-only, even with
+  `--frozen --no-sync`.
+- **The `deny` line is optional.** It is an extra protection, since `config set` already covers what you
+  would edit there.
+- **Network:** none is needed with the default `onnx`, because the model is downloaded by a hook. With a
+  hosted embedding provider, allow its domain, or search falls back to exact words.
+- **Only if** you run `--sync` or `index` from the Bash tool before the model was downloaded, allow
+  `huggingface.co` and `*.hf.co`.
+
+### An outer wrapper (bubblewrap and similar)
+
+- **Make `~/.memsearch-mini` writable**, and create it before the wrapper starts. Binding a directory that
+  does not exist fails or is ignored.
+- **Keep `~/.claude` writable**, as Claude Code itself requires. That covers the plugin and the
+  summarizer's own files.
+
+Wrappers often use `--unshare-pid` and `--die-with-parent`, which kill every background process when
+Claude Code exits. The plugin is built to survive that:
+
+| Interrupted | What happens next |
+|---|---|
+| The first installation | Avoid it with the [prepare step](#2-prepare-it), which runs in the foreground. With `--plugin-dir` or Codex, the command is `/path/to/memsearch-mini/bin/memsearch-mini index`. If it is interrupted in the background, sessions show `installing runtime in the background` for up to 30 minutes, until the lock left behind (`~/.memsearch-mini/venvs/<hash>.lock`) expires. Then it tries again, and the model download resumes where it stopped. |
+| Indexing | The next session notices that the journals are newer than the index and updates it. |
+| A summary | The next session start or turn end finishes it, in the journal of the day it happened. |
+
+<details>
+<summary>What each part writes and which network it uses</summary>
+
+| Part | Runs | Writes to | Network |
+|---|---|---|---|
+| Hooks and their background processes (installation, indexing, summaries) | Outside the Bash sandbox, inside the wrapper | `~/.memsearch-mini`, `<project>/.memsearch-mini`, and `~/.claude` (the state of `claude -p`) | The summarizer (`claude -p`, or the vendor in `api` mode). The first index downloads the model from `huggingface.co`. |
+| The `memory-recall` skill (`search`, `expand`, `transcript`) | Inside the Bash sandbox | `~/.memsearch-mini/uv-cache` | None with `onnx`. A hosted embedding provider is called on every search. |
+| The plugin's own directory | — | Nothing, ever | — |
+
+</details>
+
+---
 
 ## How it works
+
+This part is for the curious and for contributors. You don't need it to use the plugin.
 
 ```
 turn ends ─▶ Stop hook ─▶ parse last turn ─▶ summarize ─▶ bullets
@@ -188,47 +622,26 @@ turn ends ─▶ Stop hook ─▶ parse last turn ─▶ summarize ─▶ bullet
                                        └─▶ expand ─▶ transcript
 ```
 
-`summarize` is whatever `[summarize] mode` selects: `harness` (the default) runs the agent CLI you
-already have, `claude -p` or `codex exec`; `api` posts the turn over HTTPS to `openai`, `anthropic`,
-`google` or `openrouter` — see [Summarizer](#summarizer). A turn that cannot be summarized is still
-journaled, with its transcript anchor in place of the bullets.
+### The three hooks
 
-### On disk
+A hook is a command the agent runs at a given moment. The bash scripts in `hooks/` only check that the
+plugin can run; the logic is in `src/memsearch_mini/hooks.py` and `capture.py`.
 
-Two places, and only two: the project, and `$MEMSEARCH_MINI_HOME` (default `~/.memsearch-mini`). **The plugin
-checkout is never written to at runtime** — no virtualenv inside it, no caches, no state.
+| Hook | Time limit | What it does |
+|---|---|---|
+| `SessionStart` | 10 s | Prints the status line. Adds a `# Recent Memory` block to the context: the two newest journals, up to 40 lines and 6000 bytes (1800 on Codex). Starts a background index if the current one is missing or older than the journals. |
+| `UserPromptSubmit` | 5 s | Adds one sentence telling the model when to run `memory-recall`. Pure bash, with no Python. |
+| `Stop` | 120 s in the background (Claude Code), 30 s (Codex) | Summarizes the turn, saves it to today's journal and starts a background index. |
 
-Per project:
-
-| Path | What it is |
-|---|---|
-| `<project>/.memsearch-mini/memory/YYYY-MM-DD.md` | Daily journal — **the source of truth**. Plain markdown, editable, versionable. |
-| `<project>/.memsearch-mini/index.db` | Derived SQLite index: chunk rows, float32 embeddings, an FTS5 table. Rebuildable. |
-| `<project>/.memsearch-mini/index.lock` | Held by a running indexer; `index --skip-if-locked` gives up instead of queueing. |
-| `<project>/.memsearch-mini/journal.lock` | Held for the instant a journal is being written. |
-| `<project>/.memsearch-mini/pending/` | One small JSON per turn whose summary is in flight (transcript path, turn uuid, time — never content). Empty whenever every turn has been written; see [Hooks](#hooks). |
-
-Under `$MEMSEARCH_MINI_HOME`:
-
-| Path | What it is |
-|---|---|
-| `~/.memsearch-mini/config.toml` | The only configuration layer. |
-| `~/.memsearch-mini/venvs/<hash>/` | The runtime, created and kept current by `uv` (`UV_PROJECT_ENVIRONMENT`). The hash comes from the plugin path, so a Claude Code install and a Codex clone get one each. |
-| `~/.memsearch-mini/venvs/<hash>.log` · `<hash>.lock` | Sync log and sync lock — *siblings* of the environment, never inside it. |
-| `~/.memsearch-mini/uv-cache/` | uv's package cache (`UV_CACHE_DIR`). |
-| `~/.memsearch-mini/python/` | Interpreter uv downloaded, if it had to (`UV_PYTHON_INSTALL_DIR`). |
-| `~/.memsearch-mini/models/` | Hugging Face cache (`HF_HOME`) — where the ONNX embedding model lands. |
-| `~/.memsearch-mini/index.log` | Output of every background indexer the hooks spawn (model download, indexing errors). Truncated past 1 MB. |
-
-Environments are keyed by the plugin path, and Claude Code installs every version under a directory
-of its own, so an update builds a new environment and abandons the previous one. `<hash>.root` is
-what makes that recoverable: it records the checkout the environment belongs to, and once that path
-is gone — Claude Code keeps the old version directory for about two weeks — the next SessionStart
-deletes the environment and its sidecars. Environments built before this existed carry no `.root`
-and are never collected; `rm -rf ~/.memsearch-mini/venvs` is always safe, the runtime rebuilds.
-
-If you already export `UV_CACHE_DIR`, `HF_HOME` or `UV_PROJECT_ENVIRONMENT`, your values are kept and
-the plugin uses those instead.
+- `Stop` prints nothing. Claude Code gives the messages of a background hook to the model, not to you, so
+  failures are reported by the next `SessionStart`.
+- While the packages are not installed, the hooks print `{}` and do nothing. They never install inline,
+  because an installation takes minutes and a hook has seconds.
+- On Codex, `Stop` has two phases. It reads the conversation at once, because Codex may delete the file,
+  and leaves the summary to a background process (`hook stop-worker`).
+- There is no hook for the end of a session, as nothing needs to be stopped.
+- The summarizer itself runs with `MEMSEARCH_MINI_DISABLE=1`, so it does not trigger the hooks that
+  started it.
 
 ### Journal format
 
@@ -241,338 +654,118 @@ the plugin uses those instead.
 - Claude Code read src/http/retry.py and found the budget is per-host, not per-request
 ```
 
-Codex entries carry the other anchor kind, `<!-- session:<id> rollout:<path> -->`, because a Codex
-rollout has no per-turn uuid. The `## Session HH:MM` heading is written lazily — only with the first
-entry of a session that actually produced content — and the anchor itself doubles as the "heading
-already written" marker. The anchors are what makes the third recall layer possible: they point back
-at the raw transcript, for as long as the host keeps it (Claude Code deletes transcripts after
-`cleanupPeriodDays`, 30 by default). After that the entry is all there is.
+- **The comment is a link to the original conversation**, which is how `memory-recall` goes back to it.
+  Codex entries use `<!-- session:<id> rollout:<path> -->`, since Codex does not identify each turn.
+- **The link expires.** Claude Code deletes conversations after `cleanupPeriodDays` (30 by default). From
+  then on, the note is all there is.
+- **The `## Session` heading** is only written with the first note of a session. The comment also tells
+  the plugin that the heading already exists.
+- **One note per turn and day.** When background work finishes, Claude Code ends the same turn again and a
+  new summary replaces the previous one. The summarizer receives the notes it is replacing, with
+  instructions to keep their facts. A failed summary never replaces a good one.
 
-A turn has one entry per day. When background work reports back, Claude Code ends the same turn again,
-and the new summary replaces the old entry. The summarizer is given the notes it is about to replace
-and told to keep their facts. A failed summary never replaces a good one. Writers take `<project>/.memsearch-mini/journal.lock` for that.
+### Recovering an interrupted summary
 
-### Hooks
+Before summarizing, the Claude Code hook writes a small file to `.memsearch-mini/pending/` saying where
+the turn is: conversation path, turn id and time, never the content. The file is deleted once the note is
+saved.
 
-| Event | Timeout | What happens |
-|---|---|---|
-| `SessionStart` | 10 s | Prints `[memsearch-mini v<version>] embedding: <provider>/<model> \| index: N chunks, updated … \| memory: <dir>`, injects a `# Recent Memory` block (two newest journals, at most 40 lines and 6000 bytes; 1800 on Codex) as `additionalContext`, and spawns a detached reindex when the index is absent or stale. |
-| `UserPromptSubmit` | 5 s | Pure bash, never starts Python: adds a one-sentence hint to the prompt telling the model when to run the `memory-recall` skill. |
-| `Stop` | 120 s async (Claude), 30 s (Codex) | Records the turn under `.memsearch-mini/pending/`, summarizes it, appends it to today's journal, drops the record, then spawns a detached `index --skip-if-locked`. It prints nothing for the user: Claude Code passes an async hook's messages to the model, not to the screen. Turns left without a summary are counted on the next SessionStart line. |
+A file older than 150 s belongs to a hook that died, because no hook outlives its 120 s limit. The next
+`SessionStart` or `Stop` in that project starts a background `hook recover`, which finds that exact turn
+in the conversation, saves it to the journal of the day it happened (unless it is already there) and
+updates the index.
 
-There is no SessionEnd hook — nothing needs stopping. On Codex the Stop hook is two-phase: it parses
-the rollout synchronously (Codex may delete it on return), writes a work file, prints `{}`, and lets
-a detached `hook stop-worker` do the summarizing and indexing.
+`SessionStart` shows `recovering N earlier turn(s) in the background`, or `N turn(s) pending, recovery at
+the next turn end` when the file is still too recent. Codex does not use this directory, only its own two
+phases.
 
-A Claude Stop hook that dies mid-summary — the host quit, a sandbox wrapper killed the process tree —
-leaves its record behind. A record older than 150 s (a hook cannot outlive its 120 s timeout) is
-handed by the next `SessionStart` or `Stop` in that project to a detached `hook recover`, which
-re-reads that exact turn from the transcript (by uuid, so a resumed session does not confuse it),
-writes it into the journal of the day it happened, skips it if it is already there, and reindexes.
-`SessionStart` says so in its status (`recovering N earlier turn(s) in the background`); a record too
-young to touch is reported as `N turn(s) pending, recovery at the next turn end`. Codex keeps its own two-phase scheme and does not use the pending directory.
+### Files
 
-Every hook is a no-op when `MEMSEARCH_MINI_DISABLE=1`, which is exactly how the summarizer child avoids
-re-entering the hooks that spawned it.
+The plugin writes in two places only: your project and `~/.memsearch-mini`. Its own directory is never
+written to while running.
 
-### One memory for many projects
+**In each project**, under `.memsearch-mini/`:
 
-`MEMSEARCH_MINI_DIR` overrides the *project* directory `<git root>/.memsearch-mini`. Export it and every
-project writes to the same journals and shares one index. (`MEMSEARCH_MINI_HOME` is the other one: it
-moves the runtime and caches, not your memories.)
-
-## Configuration
-
-`~/.memsearch-mini/config.toml` is the whole configuration surface — `$MEMSEARCH_MINI_HOME` moves the whole
-directory, `MEMSEARCH_MINI_CONFIG` moves just this file. The first SessionStart writes
-`provider = "onnx"` if the file does not exist.
-
-```toml
-[embedding]
-provider = "onnx"     # onnx | openai | openrouter | google | voyage | jina | mistral | ollama | local
-model = ""            # "" means the provider's default model
-api_key = ""          # wins over the provider's environment variable when set
-base_url = ""         # openai-compatible endpoints only
-batch_size = 0        # 0 means the provider's own default
-
-[chunking]
-max_chunk_size = 1500 # characters; larger sections are split at paragraph boundaries
-overlap_lines = 2     # lines of context carried into a split chunk
-min_chunk_size = 0    # > 0 merges consecutive small sections (one turn each) up to this size; re-index with --force after changing
-
-[claude]
-summarize_enabled = true    # false disables turn capture for Claude Code
-summarize_model = "haiku"   # passed to `claude -p --model`
-
-[codex]
-summarize_enabled = true
-summarize_model = "gpt-6-luna"   # passed to `codex exec -m`
-
-[summarize]
-mode = "harness"      # harness runs the agent CLI you already have; api calls the vendor over HTTPS
-provider = "openai"   # api mode only: openai | anthropic | google | openrouter
-model = ""            # api mode only, and required there: there is no default across vendors
-api_key = ""          # wins over the provider's environment variable when set
-base_url = ""         # "" means the provider's public endpoint
-language = ""         # "" follows the user's own language; "pt-BR" pins every bullet to it
-
-[prompts]
-summarize = ""        # path to a custom template; {{AGENT_NAME}} and {{LANGUAGE_RULE}} are substituted
-
-[memory]
-filename_suffix = ""  # "hostname" writes YYYY-MM-DD-<host>.md, for a memory folder synced between machines
-```
-
-Read and write it with the CLI, always through the launcher in the plugin directory (for a
-marketplace install that is under `~/.claude/plugins/cache/ativaone/memsearch-mini/<version>/`; for
-Codex it is `<checkout>/bin/memsearch-mini`):
-
-```bash
-bin/memsearch-mini config list
-bin/memsearch-mini config get embedding.provider
-bin/memsearch-mini config set embedding.provider openai
-bin/memsearch-mini config set claude.summarize_model sonnet
-```
-
-Unknown keys are rejected; `int` and `bool` values are coerced and validated on the way in.
-
-## Summarizer
-
-Every turn is rewritten as third-person bullets before it is journaled. `mode = "harness"` — the
-default — runs the CLI you already have, `claude -p` or `codex exec`, on the plan you already pay
-for. `mode = "api"` posts the turn to the vendor's own endpoint over HTTPS instead, with nothing but
-the Python standard library: no SDK, no extra to install, no runtime resync.
-
-| Provider | API key | Endpoint |
-|---|---|---|
-| `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1` + `/chat/completions` |
-| `anthropic` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` + `/v1/messages` |
-| `google` | `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com` + `/v1beta/models/<model>:generateContent` |
-| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` + `/chat/completions` — models are vendor-prefixed, e.g. `anthropic/claude-haiku-5.5` |
-
-`summarize.base_url` replaces that root, which is how an OpenAI-compatible gateway is reached
-(`OPENAI_BASE_URL` is honoured for `openai` too). `summarize.api_key` is an alternative to exporting
-the variable, and it wins when both are set — so replace it when you change `summarize.provider`.
-`summarize.model` has no default: api mode needs one, spelled the way that provider spells it.
-
-```bash
-bin/memsearch-mini config set summarize.mode api
-bin/memsearch-mini config set summarize.provider anthropic
-bin/memsearch-mini config set summarize.model claude-haiku-5-5
-bin/memsearch-mini config set summarize.api_key <key>
-```
-
-Prefer the config file over exporting `ANTHROPIC_API_KEY`: Claude Code reads that variable too, and
-may bill your sessions to the key instead of your plan.
-
-A setup that cannot run is reported once per session on the SessionStart line (`WARNING:
-summarize.model not set — turns recorded without summaries`), and no turn is ever dropped over it:
-each one is journaled as `- Memory summary unavailable: <reason>;` with its transcript anchor, so
-`memory-recall` can still drill into the original conversation.
-
-`summarize.language` pins the language of the bullets — `"pt-BR"`, `"Portuguese"`, whatever the model
-understands — while the default follows whichever language the user wrote in. Pinning is worth it
-when a project mixes two: half of hybrid search is the FTS5 keyword index, which matches words
-literally, so one language per journal is what makes a query in that language find its own turns.
-
-## Embedding providers
-
-| Provider | API key | Notes |
-|---|---|---|
-| `onnx` *(default)* | — | Local `gpahal/bge-m3-onnx-int8` on onnxruntime, CPU. Downloaded once into the Hugging Face cache. |
-| `openai` | `OPENAI_API_KEY` | `text-embedding-3-small`. Honours `embedding.base_url` (or `OPENAI_BASE_URL`) for compatible endpoints. |
-| `openrouter` | `OPENROUTER_API_KEY` | `openai/text-embedding-3-small` through `https://openrouter.ai/api/v1` (`embedding.base_url` overrides it). Models are vendor-prefixed. Installs the `openai` extra; never reads `OPENAI_API_KEY` or `OPENAI_BASE_URL`. |
-| `google` | `GOOGLE_API_KEY` | `gemini-embedding-001`. Set `GOOGLE_GENAI_USE_VERTEXAI=true` to authenticate through Vertex AI instead. |
-| `voyage` | `VOYAGE_API_KEY` | `voyage-3-lite`. |
-| `jina` | `JINA_API_KEY` | `jina-embeddings-v4`. |
-| `mistral` | `MISTRAL_API_KEY` | `mistral-embed`. |
-| `ollama` | — | `nomic-embed-text` against a local server; address from `OLLAMA_HOST` (default `http://localhost:11434`). Dimension is auto-detected. |
-| `local` | — | sentence-transformers `all-MiniLM-L6-v2`; CUDA, MPS or CPU, auto-detected. |
-
-`embedding.api_key` is an alternative to exporting the variable, and it takes precedence over the
-variable when both are set.
-
-Each provider needs its own SDK, so `bin/memsearch-mini` reads `embedding.provider` straight out of the
-config file and passes `--extra onnx --extra <provider>` to `uv`. The runtime remembers which extras
-it was built with, so switching provider triggers an automatic resync: the next session shows
-`installing runtime in the background` and picks it up from there, or run `bin/memsearch-mini --sync` to
-do it right away (any direct `bin/memsearch-mini <command>` call also resyncs inline first). The one
-exception is `bin/memsearch-mini hook ...`: a hook budget is seconds and a cold sync is minutes, so it
-never syncs inline — finding no runtime it prints `{}`, loses that one turn and leaves the install to
-SessionStart.
-
-Switching provider or model changes the vectors, so the identity recorded in the index no longer
-matches: the next `index` run empties the database and rebuilds it (and says so on stderr). Until
-then `search` keeps using the provider the index was built with, taking the key from that provider's
-environment variable: `embedding.api_key` and `embedding.base_url` belong to the configured provider
-and are never sent to another one.
-
-When the query cannot be embedded at all — no key, no network, provider down — `search` answers from
-the FTS5 keyword index alone and says so on stderr.
-
-## CLI reference
-
-Always invoke it as `<plugin>/bin/memsearch-mini`, never as a bare `memsearch-mini` — the launcher is what
-pins the CLI to this checkout.
-
-| Command | What it does |
+| Path | What it is |
 |---|---|
-| `memsearch-mini --version` | Version of the installed package. |
-| `memsearch-mini index [PATHS]... [--force] [--skip-if-locked]` | Index markdown; defaults to the project's memory directory. `--force` re-embeds everything, `--skip-if-locked` returns at once when another indexer is running. |
-| `memsearch-mini search QUERY [-k N] [--json] [--project DIR]` | Hybrid search: dense cosine + FTS5 keywords, fused with RRF. At most one result per turn. `score` only ranks the results of one search; `similarity` is the cosine to the query. Its scale depends on the embedding model, so compare it between searches instead of against a fixed threshold. |
-| `memsearch-mini expand CHUNK_ID [--lines N] [--json] [--project DIR]` | The full markdown section a chunk came from. |
-| `memsearch-mini transcript PATH [--turn UUID] [--context N] [--json]` | Render the original conversation — including tool calls — from a Claude Code JSONL or a Codex rollout. `--turn` shows that whole turn, `--context` adds N turns on each side. |
-| `memsearch-mini config get KEY` · `set KEY VALUE` · `list [--json]` | Read and write `config.toml`. |
-| `memsearch-mini stats` | Chunk count, provider, model and last index time. |
-| `memsearch-mini reset --yes` | Empty this project's index. The markdown is untouched. |
-| `memsearch-mini hook …` | Internal: what the launchers exec. Always prints one JSON object and exits 0. |
+| `memory/YYYY-MM-DD.md` | The journals, **the source of truth** |
+| `index.db` | The index: text, embeddings and the FTS5 keyword table, in SQLite. Can be rebuilt. |
+| `index.lock` | Held while indexing |
+| `journal.lock` | Held for an instant while a note is written |
+| `pending/` | Turns still being summarized |
 
-Exit codes: `0` success, `1` runtime error, `2` usage error, `3` unrecognized transcript format.
+**In your home**, under `~/.memsearch-mini/`:
 
-## Troubleshooting
+| Path | What it is |
+|---|---|
+| `config.toml` | Your settings |
+| `venvs/<hash>/` | The runtime environment, managed by `uv` |
+| `venvs/<hash>.log` · `<hash>.lock` · `<hash>.root` | Beside each environment: installation log (restarted past 1 MB), lock, and the plugin copy it belongs to |
+| `uv-cache/` | Packages downloaded by uv (`UV_CACHE_DIR`) |
+| `python/` | Python downloaded by uv, if needed (`UV_PYTHON_INSTALL_DIR`) |
+| `models/` | The embedding model (`HF_HOME`) |
+| `index.log` | Output of the background indexing (restarted past 1 MB) |
 
-- **Anything unexplained: read the sync log**, `~/.memsearch-mini/venvs/<hash>.log`. Every sync appends a
-  timestamped header there, and the log is truncated when it passes 1 MB.
-- **`installing runtime in the background` on every session** — the sync keeps failing. Read that
-  log, then run `bin/memsearch-mini --sync` by hand to see the error in the foreground.
-- **`index: not built yet — building in background` on every session** — the background indexer
-  keeps failing (no network for the model download, a broken provider, a missing API key). Read
-  `~/.memsearch-mini/index.log`, then run `bin/memsearch-mini index` by hand to see the error in the foreground.
-- **`uv not found on PATH — memory disabled`** — install uv from <https://docs.astral.sh/uv/>. The
-  hooks add `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/opt/homebrew/bin` before giving up.
-- **`ERROR: <VAR> not set — memory search disabled`** — export the provider's key, or go back to the
-  local provider with `bin/memsearch-mini config set embedding.provider onnx`.
-- **`ERROR: onnxruntime not installed`** — the runtime is incomplete: `bin/memsearch-mini --sync`.
-- **Results look stale or wrong** — `bin/memsearch-mini index --force` re-embeds everything. To start
-  clean, `bin/memsearch-mini reset --yes` and index again; deleting `index.db` works too.
-- **Turn it off** — `MEMSEARCH_MINI_DISABLE=1` makes every launcher and hook print `{}` and exit.
-- **Relocate everything** — `MEMSEARCH_MINI_HOME=/somewhere/else` moves the whole directory;
-  `UV_PROJECT_ENVIRONMENT` moves just the runtime environment (its log is always
-  `<environment path>.log`). Useful when `$HOME` is on a filesystem you would rather keep small.
-- **`this SQLite build has no FTS5 module`** — set `MEMSEARCH_MINI_NO_FTS=1` for dense-vector search only,
-  or use a Python whose `sqlite3` was built with FTS5.
-- **A journal is being skipped** — files above `MEMSEARCH_MINI_MAX_FILE_MB` (default 8) are reported as
-  failures and skipped; the rest of the run still succeeds. Raise the limit or split the file.
-- **`WARNING: N turn(s) without a summary`** on the SessionStart line — the summarizer is failing, and
-  the reason of the last failure follows. An expired key, a rate limit and a model the vendor retired
-  all look like this.
-- **`no index at …` from `search`** — the command ran outside the project the session was started in.
-  Pass `--project <dir>`.
-- **Codex summaries look truncated** — the rollout text handed to the summarizer is capped at
-  `MEMSEARCH_MINI_SUMMARY_MAX_CHARS` characters (default 8000).
-- **A turn is missing from a journal** — look in `<project>/.memsearch-mini/pending/`. A record there means
-  its Stop hook died before writing; it is recovered at the next session start or turn end, once it
-  is 150 s old. A `.working` suffix means the recovery is running right now.
+### Runtime environments
 
-## Sandbox
+The *runtime* is the Python environment the plugin runs in. Each copy of the plugin has its own,
+identified by a hash of the copy's path. Claude Code installs every version in a new directory, so an
+update creates a new environment, and a Codex clone has another one.
 
-Claude Code can run under two sandboxes at once: the harness's own `sandbox` block in `settings.json`
-(a write allowlist and a network filter that apply **only to the Bash tool**) and an outer wrapper
-such as bubblewrap that mounts everything read-only except a few paths. The plugin works under both
-once each layer knows about `$MEMSEARCH_MINI_HOME`.
+Old environments are removed by themselves. Claude Code deletes an old version's directory after about two
+weeks, and the next `SessionStart` then deletes the environment whose `.root` file points to it.
+Environments created before `.root` existed are never collected. Running `rm -rf ~/.memsearch-mini/venvs`
+is always safe: what is needed is installed again.
 
-### Which layer runs what
+Each embedding provider needs its own package, so the environment is installed with
+`--extra onnx --extra <provider>` (OpenRouter uses the `openai` one). It remembers which extras it has, and
+that is how a change of provider triggers a new installation.
 
-| Code path | Runs | Writes | Network |
-|---|---|---|---|
-| Hooks and the children they detach (`uv sync`, the indexer, `claude -p`) | outside the Bash sandbox, inside the wrapper | `~/.memsearch-mini`, `<project>/.memsearch-mini`, `~/.claude` (the summarizer's own state) | `claude -p` reaches the API — in `[summarize] mode = "api"` the hook calls the vendor endpoint itself; the first index downloads the model from `huggingface.co` |
-| `memory-recall` skill (`bin/memsearch-mini search` / `expand` / `transcript`) | through the Bash tool, so inside the Bash sandbox | `~/.memsearch-mini/uv-cache` — `uv run` refuses to start when its cache is read-only, even with `--frozen --no-sync` | none once the model is cached with `onnx`; a hosted embedding provider is called for every query, so allow its domain or search falls back to keywords |
-| The plugin checkout | — | nothing, ever | — |
+---
 
-### settings.json
+## About this fork
 
-```json
-"permissions": { "deny": ["Edit(~/.memsearch-mini/**)"] },
-"sandbox": { "filesystem": { "allowWrite": ["~/.memsearch-mini/"] } }
-```
+memsearch-mini is a reduced fork of [zilliztech/memsearch](https://github.com/zilliztech/memsearch) (MIT),
+a memory system for five agents, with a public Python API, a Milvus database and several optional
+subsystems. This fork keeps one job, persistent memory for **Claude Code and Codex** on a single machine,
+and removes what only existed to support the rest.
 
-Write access, not just read — reading is allowed by default anyway. The `Edit` deny is optional
-defence in depth: nothing under `~/.memsearch-mini` is meant to be hand-edited (`bin/memsearch-mini config set`
-covers the config). No extra network domain is needed: the model download runs in a hook child,
-outside the Bash filter. Allow `huggingface.co` and `*.hf.co` only if you want to run
-`bin/memsearch-mini --sync` or `index` from the Bash tool before the background indexer has cached the
-model.
-
-### An outer wrapper (bubblewrap and friends)
-
-Bind `~/.memsearch-mini` writable and create it before the wrapper starts: a bind to a missing directory
-fails or is skipped, and `~` is read-only inside. `~/.claude` has to be writable for the harness
-itself, which already covers the plugin checkout under `~/.claude/plugins` (never written to) and
-the summarizer's transcripts.
-
-Wrappers usually add `--unshare-pid` and `--die-with-parent`. Together they mean **no process outlives
-the session**: when `claude` exits, the PID namespace is torn down and every detached child dies with
-it — exactly the children this plugin relies on. It is built to survive that:
-
-- **First install.** Follow the foreground step in [Install — Claude Code](#install--claude-code)
-  (for `--plugin-dir` or Codex the launcher is `/path/to/memsearch-mini/bin/memsearch-mini index`):
-  nothing is left running in the background. If you skipped it, the detached `uv sync` (≈90 MB),
-  the model download (a few hundred MB) and the first index all run in the background of the next
-  session. Quit before they finish and the sync lock (`~/.memsearch-mini/venvs/<hash>.lock`) is left
-  behind: sessions in the next 30 minutes give up at once and print `installing runtime in the
-  background` again, then the lock goes stale and the next session retries. The model download
-  resumes from its `.incomplete` files.
-
-- **Indexer killed mid-run.** The next `SessionStart` sees journals newer than the index and
-  reindexes.
-- **Stop hook killed mid-summary.** The hook records the turn under `<project>/.memsearch-mini/pending/`
-  before it starts `claude -p`; the next `SessionStart` or `Stop` in that project recovers it (see
-  [Hooks](#hooks)). The summary lands in the journal of the day the turn happened, so quitting right
-  after an answer costs nothing but the delay. `pending/` is empty when every turn has been written:
-  look there if the last turn matters, or have a status line watch it as a "still writing" marker.
-
-## Uninstall
-
-Removing this plugin removes everything it ever created — that is a deliberate difference from
-upstream, whose self-installed `uv`, warmed package cache and globally cached embedding model all
-survived an uninstall.
-
-### What the plugin writes, and where
-
-| Location | What | Removed by |
+| | Upstream | This fork |
 |---|---|---|
-| The plugin checkout | **Nothing.** It is read-only at runtime. | Deleting the clone / `/plugin uninstall` |
-| `~/.memsearch-mini/` | Runtime environment, uv cache, downloaded interpreter, embedding model, `config.toml` | `uninstall.sh --purge`, or `rm -rf ~/.memsearch-mini` |
-| `<project>/.memsearch-mini/memory/*.md` | Your journals — **kept**, they are the source of truth | You, by hand |
-| `<project>/.memsearch-mini/index.db`, `index.lock`, `journal.lock` | Derived index and locks; safe to delete any time | `rm -f <project>/.memsearch-mini/index.db* <project>/.memsearch-mini/index.lock` |
-| `<project>/.memsearch-mini/pending/` | Records of turns still being summarized; empty in a healthy install | Itself, or `rm -rf` |
-| `~/.codex/hooks.json`, `~/.agents/skills/memory-recall` | Codex wiring | `uninstall.sh` |
-| `~/.codex/hooks.json.bak`, `~/.codex/config.toml.bak` | Your pre-plugin backups — **kept** on purpose | You, by hand |
-| `$TMPDIR/memsearch-mini-stop.*.json` | Transient Codex work files, deleted by the worker that reads them | Itself |
+| **Agents** | Five | Two. The OpenCode, OpenClaw and DeepSeek Harness plugins are gone. |
+| **Storage** | Milvus: a local file, a server or Zilliz Cloud | SQLite and numpy, one `index.db` per project. No server, no collections and no orphaned `milvus_lite` processes. |
+| **Python API** | Public | None. The package only backs the plugin's own commands. |
+| **Extras** | Background maintenance (`PROJECT.md` / `USER.md`), memory-to-skill distillation, LLM compaction of chunks, a cross-encoder reranker, a file watcher | None of these. |
+| **How it runs** | From PyPI, with `uvx --from "memsearch[onnx]" memsearch` | From its own directory, with `uv run`, so the hooks and the commands are always the same version. |
+| **Prerequisites** | Installs `uv` for you with `curl -LsSf https://astral.sh/uv/install.sh \| sh` | Installs no tools for you. |
+| **After uninstalling** | `uv`, its package cache and the model in the global Hugging Face cache stay behind | Everything is in `~/.memsearch-mini`, so removing the plugin and that directory removes it all. |
 
-### Claude Code
+What remained is upstream's work, under the same license: the journal format, the chunker, the embedding
+providers and the recall skill.
 
-```
-/plugin uninstall memsearch-mini@ativaone
-/plugin marketplace remove ativaone
-```
+### Keeping up with upstream
 
-### Codex
+Upstream changes are reviewed one by one, never merged. For each issue or pull request there are two
+questions: does the idea apply here, and can it be done without the machinery this fork avoids? What
+applies is rewritten for this codebase, with tests. What doesn't is recorded with the reason.
 
-```bash
-bash /path/to/memsearch-mini/uninstall.sh
-```
+- **Reviewed so far:** everything up to 2026-09-10, 248 issues and pull requests, including the whole open
+  backlog at that date.
+- **From then on:** each item brought over gets an issue in this repository. It links the original,
+  explains why it applies and is closed by the commit that implements it.
+- **Decisions** are kept in `.claude/upstream-sync/entries.jsonl`. The routine is the `upstream-sync` skill
+  (`.claude/skills/upstream-sync/`), which lists what has not been judged yet, records the verdicts and
+  prints a report of each run.
 
-It removes only memsearch-mini's own entries from `~/.codex/hooks.json`, and removes
-`~/.agents/skills/memory-recall` only if the skill there is actually memsearch-mini's. It deliberately
-leaves `hooks = true` under `[features]` in `~/.codex/config.toml` alone, because other tools may
-depend on it. It also prints how much `~/.memsearch-mini` is holding, and the two Claude Code commands
-above.
-
-### Then, for either host
-
-```bash
-bash /path/to/memsearch-mini/uninstall.sh --purge   # or simply: rm -rf ~/.memsearch-mini
-```
-
-That takes the runtime, the uv cache, any interpreter uv downloaded, the embedding model and your
-config with it. Project journals are untouched. Finally, delete the checkout if you cloned one.
+---
 
 ## Migrating from upstream memsearch
 
-Nothing here runs automatically — these are the steps to run on your own machine.
+Nothing here runs by itself. These are steps for you to follow on your machine.
 
-**Claude Code**
+**1. Replace the plugin.**
+
+Claude Code:
 
 ```
 /plugin uninstall memsearch
@@ -581,66 +774,52 @@ Nothing here runs automatically — these are the steps to run on your own machi
 /plugin install memsearch-mini@ativaone
 ```
 
-**Codex** — delete the skills that no longer exist, then reinstall:
+Codex:
 
 ```bash
-rm -rf ~/.agents/skills/memory-config ~/.agents/skills/memory-to-skill
+rm -rf ~/.agents/skills/memory-config ~/.agents/skills/memory-to-skill    # skills that no longer exist
 bash /path/to/memsearch-mini/codex/install.sh
 ```
 
-The installer replaces `~/.agents/skills/memory-recall` and strips upstream's hook entries
+The Codex installer replaces the `memory-recall` skill and removes upstream's hooks
 (`plugins/codex/hooks/…`) from `~/.codex/hooks.json`, keeping a `.bak` of the previous file.
 
-**Optional cleanup of the Milvus era** — none of this is read any more:
-
-```bash
-rm -f ~/.memsearch/milvus.db*  ~/.memsearch/.pypi-latest
-rm -f .memsearch/.index-state.json .memsearch/.watch.pid .memsearch/.index.pid   # per project
-pkill -f milvus_lite            # leftover background processes, if any
-uv tool uninstall memsearch     # the old standalone CLI, if you installed it
-```
-
-Upstream also left the embedding model in the shared Hugging Face cache (usually
-`~/.cache/huggingface/hub/models--gpahal--bge-m3-onnx-int8`) and the PyPI package in uv's cache.
-This fork redownloads the model into `~/.memsearch-mini/models/`, so the old copy is only worth keeping if
-another tool of yours uses that cache.
-
-**Config** — keep `[embedding]` and `[chunking]` as they are. `[milvus]`, `[llm]`, `[reranker]` and
-`[plugins.*]` are no longer read (they are ignored, so you can leave them or delete them), and
-project-level `.memsearch.toml` files are gone: `~/.memsearch-mini/config.toml` is the only layer.
-Summarization is configured with `[claude]` / `[codex]` `summarize_enabled` and `summarize_model`
-instead of the old `[plugins.<agent>.summarize]` block. `prompts.summarize` still works.
-
-**Your journals move with you.** The format is unchanged, but the directory is not — create
-`.memsearch-mini/` in each project and move the markdown across:
+**2. Move your journals.** The format is the same, but the directory changed. In each project:
 
 ```bash
 mkdir -p .memsearch-mini
-mv .memsearch/memory .memsearch-mini/memory                  # per project
-mv ~/.memsearch/config.toml ~/.memsearch-mini/config.toml    # optional, keeps your settings
+mv .memsearch/memory .memsearch-mini/memory
 ```
 
-The first session after that sees no index and builds one from the markdown in the background —
-SQLite only, nothing is read from Milvus — and everything is searchable again. Chunk ids changed,
-but nothing on disk refers to them.
+The next session builds the index from them in the background, and everything can be searched again.
+Nothing is read from Milvus. The ids of the search results change, but no file refers to them.
 
-## Upstream sync
+**3. Bring your settings, if you want.**
 
-Keeping up with [zilliztech/memsearch](https://github.com/zilliztech/memsearch) is part of this
-repository's routine, not an afterthought — but it is done case by case, never as a merge. Every
-upstream issue and pull request is judged against this fork's reduced scope: does the concept
-apply here, and can it be fixed without adding the machinery this fork exists to avoid? What
-applies is ported in this codebase's own terms, with tests. What does not is recorded with the
-reason.
+```bash
+mv ~/.memsearch/config.toml ~/.memsearch-mini/config.toml
+```
 
-- **Everything up to 2026-09-10 has been reviewed** — 248 upstream issues and pull requests,
-  including the whole open backlog at that date.
-- **Future items are tracked as issues in this repository.** Each port opens an issue here that
-  links the upstream item, states why it applies and what was done, and is closed by the commit
-  that references it. Not every upstream item will apply — most will not — but every one of them
-  is analyzed, and the verdicts live in `.claude/upstream-sync/entries.jsonl`.
-- The routine is the project-local Claude Code skill `upstream-sync` (`.claude/skills/upstream-sync/`),
-  which lists what is still unjudged, records verdicts, and prints a console report of each run.
+- `[embedding]`, `[chunking]` and `prompts.summarize` still work.
+- `[milvus]`, `[llm]`, `[reranker]` and `[plugins.*]` are ignored, so you can leave or delete them.
+- Summaries are now configured with `summarize_enabled` and `summarize_model` under `[claude]` and
+  `[codex]`, instead of `[plugins.<agent>.summarize]`.
+- Per-project `.memsearch.toml` files are no longer read.
+
+**4. Clean up what is left, if you want.** None of it is used any more:
+
+```bash
+rm -f ~/.memsearch/milvus.db*  ~/.memsearch/.pypi-latest
+rm -f .memsearch/.index-state.json .memsearch/.watch.pid .memsearch/.index.pid   # in each project
+pkill -f milvus_lite            # leftover background processes, if any
+uv tool uninstall memsearch     # the old standalone command, if you installed it
+```
+
+Upstream also left the embedding model in the shared Hugging Face cache (usually
+`~/.cache/huggingface/hub/models--gpahal--bge-m3-onnx-int8`) and its package in uv's cache. This fork
+downloads its own copy of the model, so keep the old one only if another tool uses it.
+
+---
 
 ## Development
 
@@ -651,18 +830,30 @@ uv run ruff check src tests
 uv run ruff format --check src tests
 ```
 
-CI (`.github/workflows/test.yml`) runs the same commands on Python 3.10 and 3.12, from the lockfile,
-which is the same path a user's install takes. A plain `uv sync` like the one above puts a `.venv` in
-the checkout, which is fine for development — the installed plugin never does that, it keeps its
-environment under `~/.memsearch-mini/venvs/`.
+To try your working copy in Claude Code, without the marketplace:
 
-**Release.** Bump the version in three files — `pyproject.toml`, `.claude-plugin/plugin.json`, and
-`.claude-plugin/marketplace.json` (both `metadata.version` and the plugin entry). `tests/test_packaging.py`
-fails if they disagree. Then `uv lock`, run the tests, commit, and tag `vX.Y.Z`. Users pick the new
-version up with `/plugin update`.
+```bash
+claude --plugin-dir /path/to/memsearch-mini
+```
+
+CI (`.github/workflows/test.yml`) runs the same checks on Python 3.10 and 3.12, from the lockfile, just as
+a user's installation does. The `uv sync` above creates a `.venv` in the checkout. That is fine for
+development; the installed plugin never does it.
+
+**Releasing a version**
+
+1. Bump the version in `pyproject.toml`, `.claude-plugin/plugin.json` and
+   `.claude-plugin/marketplace.json` (in the latter, both `metadata.version` and the plugin entry).
+   `tests/test_packaging.py` fails if they differ.
+2. Run `uv lock` and the tests.
+3. Commit, and tag `vX.Y.Z`. Users get it with `/plugin update`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the conventions.
+
+---
 
 ## License
 
-MIT — see [LICENSE](LICENSE). This is a derivative work of
+MIT, see [LICENSE](LICENSE). This is a derivative work of
 [zilliztech/memsearch](https://github.com/zilliztech/memsearch), Copyright (c) 2025 Zilliz Inc.,
 distributed under the same license.
