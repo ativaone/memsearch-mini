@@ -409,7 +409,7 @@ def test_transcript_selects_a_turn_with_context(tmp_path) -> None:
 
     payload = json.loads(run("transcript", str(path), "--turn", "u-one", "--context", "0", "--json").stdout)
 
-    assert [turn["uuid"] for turn in payload] == ["u-one"]
+    assert [turn["uuid"] for turn in payload] == ["u-one", "a-one"]  # the prompt and its answer
     assert payload[0]["role"] == "user"
     assert payload[0]["tools"] == []
 

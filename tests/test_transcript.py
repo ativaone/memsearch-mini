@@ -265,3 +265,56 @@ def test_assistant_text_is_never_stripped(tmp_path: Path) -> None:
     ]
     p = _write(tmp_path / "c.jsonl", rows)
     assert tr.parse_transcript(p)[1].text == "see <system-reminder>quoted</system-reminder>"
+
+
+# --- selecting and rendering whole turns --------------------------------------
+
+
+def _long_turn(steps: int) -> list[dict]:
+    """A prompt, *steps* tool calls in entries of their own, and the outcome, as Claude Code writes them."""
+    rows = [_user("the request", "u1")]
+    for i in range(steps):
+        block = {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": f"step {i}"}}
+        rows.append({"type": "assistant", "uuid": f"a{i}", "message": {"content": [block]}})
+        rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{i}"}]}})
+    rows.append({"type": "assistant", "uuid": "end", "message": {"content": [{"type": "text", "text": "OUTCOME"}]}})
+    return rows
+
+
+def test_selecting_a_turn_reaches_its_outcome(tmp_path: Path) -> None:
+    rows = [_user("previous", "u0"), *_long_turn(12), _user("next", "u2"), _user("last", "u3")]
+    turns = tr.parse_transcript(_write(tmp_path / "c.jsonl", rows))
+
+    selected = tr.select_turns(turns, "u1")
+    assert (selected[0].text, selected[-1].text, len(selected)) == ("the request", "OUTCOME", 14)
+    assert tr.select_turns(turns, "a5") == selected  # any entry of the turn selects it
+
+    around = tr.select_turns(turns, "u1", 1)
+    assert (around[0].text, around[-1].text) == ("previous", "next")
+    assert tr.select_turns(turns, "u1", 9) == turns
+
+
+def test_an_interruption_does_not_split_a_turn(tmp_path: Path) -> None:
+    rows = [_user("the request", "u1"), _user("[Request interrupted by user]", "x"), *_long_turn(1)[1:]]
+    turns = tr.parse_transcript(_write(tmp_path / "c.jsonl", rows))
+
+    assert tr.select_turns(turns, "u1")[-1].text == "OUTCOME"
+
+
+def test_an_oversized_render_keeps_the_request_and_the_outcome(tmp_path: Path) -> None:
+    rows = _long_turn(2)
+    rows[1]["message"]["content"][0]["input"]["command"] = "x" * 50_000
+
+    rendered = tr.format_turns(tr.parse_transcript(_write(tmp_path / "c.jsonl", rows)))
+
+    assert "the request" in rendered and "OUTCOME" in rendered and "transcript truncated" in rendered
+    assert len(rendered) <= tr.MAX_RENDER_CHARS + 80
+
+
+def test_slash_command_arguments_are_kept(tmp_path: Path) -> None:
+    text = "<command-name>/review</command-name>\n<command-args>the store module</command-args>"
+    recap = {**_user("RECAP", "c"), "isCompactSummary": True}
+
+    turns = tr.parse_transcript(_write(tmp_path / "c.jsonl", [_user(text, "u1"), recap]))
+
+    assert [t.text for t in turns] == ["/review the store module"]

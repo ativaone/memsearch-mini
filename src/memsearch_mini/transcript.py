@@ -24,7 +24,7 @@ from typing import Any
 # output is secondary (kept short), and the whole rendering is capped. One budget,
 # applied the same way on every path.
 MAX_OUTPUT_CHARS = 200  # per tool-call output (keep just the key first lines)
-MAX_RENDER_CHARS = 12_000  # total rendered transcript, head-truncated past this
+MAX_RENDER_CHARS = 12_000  # total rendered transcript, cut in the middle past this
 
 
 class UnknownTranscriptFormat(Exception):
@@ -104,16 +104,37 @@ HARNESS_TAGS = (
     "command-name",
     "command-message",
     "command-args",
+    "skill-format",
     "local-command-stdout",
+    "local-command-stderr",
     "local-command-caveat",
+    "bash-stdout",
+    "bash-stderr",
     "task-notification",
 )
 _HARNESS_RE = re.compile(rf"<({'|'.join(HARNESS_TAGS)})>.*?</\1>[ \t]*\n?", re.DOTALL)
+_COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.DOTALL)
+_COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
+# User entries that are neither a prompt nor the start of a turn: the interruption marker and
+# a `!command` run from the prompt box.
+NOT_A_PROMPT = ("[Request interrupted by user", "<bash-input>")
+
+
+def slash_command(text: str) -> str:
+    """``/name args`` as the user typed it, rebuilt from the harness's wrapper, or ``""``."""
+    name, args = _COMMAND_NAME_RE.search(text), _COMMAND_ARGS_RE.search(text)
+    return f"{name[1].strip()} {args[1].strip() if args else ''}".strip() if name else ""
 
 
 def strip_harness_tags(text: str) -> str:
-    """User text without harness-injected blocks (see :data:`HARNESS_TAGS`)."""
-    return _HARNESS_RE.sub("", text).strip()
+    """User text without harness-injected blocks (see :data:`HARNESS_TAGS`).
+
+    The arguments of a slash command are the user's own words — often the whole request — so a
+    command that carries any is kept as ``/name args``; a bare one (``/clear``) still vanishes.
+    """
+    command = slash_command(text)
+    body = _HARNESS_RE.sub("", text).strip()
+    return "\n".join(part for part in (command if " " in command else "", body) if part)
 
 
 def _parse_claude(entries: list[dict[str, Any]]) -> list[Turn]:
@@ -122,8 +143,9 @@ def _parse_claude(entries: list[dict[str, Any]]) -> list[Turn]:
     for entry in entries:
         etype = entry.get("type")
         # Subagent traffic (isSidechain, both roles) and harness-injected user entries such as
-        # skill bodies (isMeta) are written as ordinary entries but are nobody's words here.
-        if entry.get("isSidechain") or (etype == "user" and entry.get("isMeta")):
+        # skill bodies (isMeta) or the recap written by a compaction (isCompactSummary) are
+        # written as ordinary entries but are nobody's words here.
+        if entry.get("isSidechain") or (etype == "user" and (entry.get("isMeta") or entry.get("isCompactSummary"))):
             continue
         msg = entry.get("message", {}) if isinstance(entry.get("message"), dict) else {}
         content = msg.get("content", "")
@@ -150,7 +172,7 @@ def _parse_claude(entries: list[dict[str, Any]]) -> list[Turn]:
                 if b.get("type") == "text":
                     turn.text += (("\n" if turn.text else "") + b.get("text", "")).rstrip()
                 elif b.get("type") == "tool_use":
-                    tc = ToolCall(name=b.get("name", "tool"), command=_render_tool_input(b.get("input", {})))
+                    tc = ToolCall(name=b.get("name", "tool"), command=render_tool_input(b.get("input", {})))
                     turn.tools.append(tc)
                     if b.get("id"):
                         pending[b["id"]] = tc
@@ -159,7 +181,7 @@ def _parse_claude(entries: list[dict[str, Any]]) -> list[Turn]:
     return turns
 
 
-def _render_tool_input(tool_input: Any) -> str:
+def render_tool_input(tool_input: Any) -> str:
     """Full (untruncated) rendering of a tool input — prefer the shell command."""
     if isinstance(tool_input, dict):
         for key in ("command", "cmd", "query", "pattern", "file_path", "path"):
@@ -201,7 +223,7 @@ def _parse_codex(entries: list[dict[str, Any]]) -> list[Turn]:
                     parsed = json.loads(args) if isinstance(args, str) else args
                 except json.JSONDecodeError:
                     parsed = args
-                tc = ToolCall(name=payload.get("name", "tool"), command=_render_tool_input(parsed))
+                tc = ToolCall(name=payload.get("name", "tool"), command=render_tool_input(parsed))
                 if cur is None:
                     cur = Turn(role="assistant")
                     turns.append(cur)
@@ -231,12 +253,21 @@ def parse_transcript(path: str | Path) -> list[Turn]:
     return _PARSERS[detect_format(entries)](entries)
 
 
-def select_turns(turns: list[Turn], turn_id: str | None, context: int) -> list[Turn]:
+def select_turns(turns: list[Turn], turn_id: str | None, context: int = 0) -> list[Turn]:
+    """The whole conversation turn *turn_id* belongs to, plus *context* whole turns on each side.
+
+    A conversation turn is a prompt and everything up to the next one. Claude Code writes every
+    assistant block as an entry of its own, so counting entries instead would show the first few
+    steps of a long turn and never its outcome.
+    """
     if not turn_id:
         return turns
     for i, t in enumerate(turns):
         if t.uuid and (t.uuid.startswith(turn_id) or turn_id.startswith(t.uuid[:8])):
-            return turns[max(0, i - context) : i + context + 1]
+            starts = [k for k, o in enumerate(turns) if o.role == "user" and not o.text.startswith(NOT_A_PROMPT)]
+            starts = [0, *(k for k in starts if k > 0), len(turns)]
+            own = max(k for k, start in enumerate(starts) if start <= i)
+            return turns[starts[max(0, own - context)] : starts[min(len(starts) - 1, own + context + 1)]]
     return turns  # turn not found (e.g. format has no per-turn ids) → return all
 
 
@@ -253,6 +284,8 @@ def format_turns(turns: list[Turn]) -> str:
                 lines.append(f"  → {tc.output}")
         lines.append("")
     rendered = "\n".join(lines).strip() + "\n"
-    if len(rendered) > MAX_RENDER_CHARS:
-        rendered = rendered[:MAX_RENDER_CHARS] + "\n…[transcript truncated]\n"
+    omitted = len(rendered) - MAX_RENDER_CHARS
+    if omitted > 0:  # cut the middle: the request opens a turn and its outcome closes it
+        head = MAX_RENDER_CHARS // 3
+        rendered = f"{rendered[:head]}\n…[transcript truncated: {omitted} characters]…\n{rendered[head + omitted :]}"
     return rendered

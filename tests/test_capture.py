@@ -136,6 +136,7 @@ def test_claude_extracts_only_the_last_turn(tmp_path):
         "=== Transcript of a conversation between User and Claude Code ===\n"
         "[User]: LAST_TURN_QUESTION\n"
         "[Claude Code]: ASSISTANT_REPLY\n"
+        "[Claude Code ran]: TOOL_COMMAND\n"
         "[Claude Code]: FINAL_ANSWER"
     )
     assert turn.usable
@@ -145,7 +146,6 @@ def test_claude_extracts_only_the_last_turn(tmp_path):
     for noise in (
         "FIRST_TURN",
         "SECRET_THINKING",
-        "TOOL_COMMAND",
         "TOOL_RESULT_NOISE",
         "META_NOISE",
         "SKILL_BODY_NOISE",
@@ -497,7 +497,7 @@ def test_summarize_codex_argv_and_env(tmp_path, monkeypatch):
     )
 
     summary, reason = capture.summarize(
-        "TRANSCRIPT_BODY", platform="codex", model="gpt-5.1-codex-mini", prompt="PROMPT_BODY", cwd=tmp_path
+        "TRANSCRIPT_BODY", platform="codex", model="gpt-6-luna", prompt="PROMPT_BODY", cwd=tmp_path
     )
 
     assert (summary, reason) == ("- Codex noted the outcome.", "")
@@ -512,7 +512,7 @@ def test_summarize_codex_argv_and_env(tmp_path, monkeypatch):
         "-c",
         'model_reasoning_effort="low"',
         "-m",
-        "gpt-5.1-codex-mini",
+        "gpt-6-luna",
         "PROMPT_BODY\n\nHere is the transcript:\n\nTRANSCRIPT_BODY",
     ]
     env = dict(line.split("=", 1) for line in _log(tmp_path, "env.txt").splitlines() if "=" in line)
@@ -707,10 +707,10 @@ def test_journal_claude_golden_and_lazy_session_heading(tmp_path):
     assert path == memory / "2026-07-23.md"
     assert path.read_text(encoding="utf-8") == first
 
-    _append(memory, summary="- A second turn of the same session.")
+    _append(memory, turn_uuid="turn-a2", summary="- A second turn of the same session.")
     second = first + (
         "### 12:34\n"
-        "<!-- session:session-a turn:turn-a transcript:/tmp/session-a.jsonl -->\n"
+        "<!-- session:session-a turn:turn-a2 transcript:/tmp/session-a.jsonl -->\n"
         "- A second turn of the same session.\n"
         "\n"
     )
@@ -816,3 +816,286 @@ def test_claude_extracts_a_specific_turn_by_uuid(tmp_path):
     assert "LAST_TURN" not in turn.text
     assert capture.extract_last_turn(path, "claude", turn_uuid="turn-2").turn_uuid == "turn-2"
     assert not capture.extract_last_turn(path, "claude", turn_uuid="never-written").usable
+
+
+# --- where a turn starts: slash commands, compaction, shell mode ---------------
+
+
+def _user(text: str, uuid: str = "u", **extra) -> dict:
+    return {"type": "user", "uuid": uuid, "message": {"content": text}, **extra}
+
+
+def _assistant(*blocks) -> dict:
+    content = [{"type": "text", "text": block} if isinstance(block, str) else block for block in blocks]
+    return {"type": "assistant", "message": {"content": content}}
+
+
+def _tool(name: str, call_id: str = "", **tool_input) -> dict:
+    return {"type": "tool_use", "id": call_id, "name": name, "input": tool_input}
+
+
+def _result(call_id: str, **extra) -> dict:
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, **extra}]}}
+
+
+def _command(name: str, args: str = "") -> str:
+    return (
+        f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n"
+        f"<command-args>{args}</command-args>"
+    )
+
+
+def _last(tmp_path, *rows):
+    return capture.extract_last_turn(_jsonl(tmp_path / "s.jsonl", list(rows)), "claude")
+
+
+def test_a_slash_command_with_arguments_starts_its_own_turn(tmp_path):
+    """The arguments are the request; dropping them credited the work to the previous prompt."""
+    turn = _last(
+        tmp_path,
+        _user("EARLIER_REQUEST", "u1"),
+        _assistant("EARLIER_ANSWER"),
+        _user(_command("review", "check the store module"), "u2"),
+        _user("SKILL_BODY", "m1", isMeta=True),
+        _assistant("Two bugs found."),
+    )
+
+    assert turn.turn_uuid == "u2"
+    assert "[User]: /review check the store module\n" in turn.text
+    assert "EARLIER" not in turn.text and "SKILL_BODY" not in turn.text
+
+
+def test_a_bare_slash_command_starts_a_turn_only_when_it_reaches_the_agent(tmp_path):
+    prompt = [_user("REAL_REQUEST", "u1"), _assistant("Working.")]
+    skill = [_user(_command("commit"), "u2"), _user("SKILL_BODY", "m1", isMeta=True), _assistant("Committed.")]
+    local = [
+        _user(_command("model", "opus"), "u3"),
+        _user("<local-command-stdout>Set model to opus</local-command-stdout>", "u4"),
+        _assistant("Done."),
+    ]
+
+    assert _last(tmp_path, *prompt, *skill).turn_uuid == "u2"
+    assert "[User]: /commit\n" in _last(tmp_path, *prompt, *skill).text
+    assert _last(tmp_path, *prompt, *local).turn_uuid == "u1"  # the harness answered /model by itself
+
+
+def test_a_compaction_does_not_start_a_turn(tmp_path):
+    turn = _last(
+        tmp_path,
+        _user("ORIGINAL_REQUEST", "u1"),
+        _assistant("First half."),
+        _user("This session is being continued. RECAP", "c1", isCompactSummary=True),
+        _assistant("Second half."),
+    )
+
+    assert turn.turn_uuid == "u1"
+    assert "ORIGINAL_REQUEST" in turn.text and "First half." in turn.text and "Second half." in turn.text
+    assert "RECAP" not in turn.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Request interrupted by user]",
+        "<bash-input>ls</bash-input>",
+        "<bash-stdout>a.txt</bash-stdout><bash-stderr></bash-stderr>",
+        "<task-notification>done</task-notification>",
+    ],
+)
+def test_entries_that_are_not_prompts_do_not_start_a_turn(tmp_path, text):
+    turn = _last(tmp_path, _user("REAL_REQUEST", "u1"), _assistant("Working."), _user(text, "x1"), _assistant("Done."))
+
+    assert turn.turn_uuid == "u1"
+    assert turn.text.endswith("[Claude Code]: Done.")
+
+
+# --- tool calls in the summarizer's input --------------------------------------
+
+
+def test_tool_calls_reach_the_summarizer_without_their_output(tmp_path):
+    turn = _last(
+        tmp_path,
+        _user("fix it", "u1"),
+        _assistant(_tool("Read", "t0", file_path="src/app.py")),
+        _assistant(_tool("Edit", "t1", file_path="src/app.py", old_string="OLD_CODE", new_string="NEW_CODE")),
+        _assistant(_tool("Edit", "t2", file_path="src/app.py", old_string="x", new_string="y")),
+        _assistant(_tool("Bash", "t3", command="pytest -q\n  tests", description="Run the tests")),
+        _result("t3", is_error=True, content="FAILED_OUTPUT"),
+        _assistant(_tool("Bash", "t4", command="pytest -q")),
+        _result("t4", content="PASSED_OUTPUT"),
+        _assistant(_tool("mcp__crm__lookup", "t5", customer="PRIVATE_ARGUMENT")),
+        _assistant("Fixed."),
+    )
+
+    assert turn.text.splitlines()[1:] == [
+        "[User]: fix it",
+        "[Claude Code edited]: src/app.py",  # once, however many edits
+        "[Claude Code ran]: Run the tests — pytest -q tests (failed)",
+        "[Claude Code ran]: pytest -q",
+        "[Claude Code used]: mcp__crm__lookup",
+        "[Claude Code]: Fixed.",
+    ]
+
+
+def test_tool_lines_stay_within_their_budget_and_keep_both_ends(tmp_path):
+    calls = [_assistant(_tool("Bash", f"t{i}", command=f"step-{i:03d} " + "x" * 300)) for i in range(100)]
+
+    turn = _last(tmp_path, _user("go", "u1"), *calls, _assistant("OUTCOME"))
+
+    tools = [line for line in turn.text.splitlines() if line.startswith("[Claude Code ran]")]
+    assert sum(len(line) + 1 for line in tools) <= capture._TOOL_BUDGET["claude"]
+    assert "step-000" in tools[0] and "step-099" in tools[-1]
+    assert turn.text.count("tool calls omitted") == 1
+    assert turn.text.endswith("[Claude Code]: OUTCOME")  # the conversation itself is never cut
+
+
+def test_codex_function_calls_reach_the_summarizer(tmp_path):
+    rows = [
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "deploy"}},
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "shell", "arguments": '{"command": ["bash", "-lc", "make"]}'},
+        },
+        {"type": "event_msg", "payload": {"type": "agent_message", "message": "done"}},
+    ]
+
+    turn = capture.extract_last_turn(_jsonl(tmp_path / "rollout-z.jsonl", rows), "codex")
+
+    assert "[User]: deploy\n[Codex ran]: bash -lc make\n[Codex]: done" in turn.text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -H 'Authorization: Bearer HIDDENhidden1234' https://x.test",
+        "OPENAI_API_KEY=HIDDENhidden1234 python run.py",
+        "export DB_PASSWORD='HIDDEN hidden'",
+        'curl -d \'{"client_secret": "HIDDENhidden"}\' https://x.test',
+        "bin/memsearch-mini config set summarize.api_key HIDDENhidden1234",
+        "psql postgres://admin:HIDDENhidden@db.test/app",
+        "echo sk-ant-HIDDENhidden1234567890",
+        "git clone https://ghp_HIDDENhidden1234567890@github.com/a/b",
+    ],
+)
+def test_credentials_in_command_lines_are_redacted(tmp_path, command):
+    turn = _last(tmp_path, _user("go", "u1"), _assistant(_tool("Bash", "t1", command=command)), _assistant("ok"))
+
+    assert "HIDDEN" not in turn.text and "hidden" not in turn.text
+    assert "[redacted]" in turn.text
+
+
+def test_redaction_leaves_ordinary_commands_alone():
+    for command in ("pytest -q tests/test_store.py", "git log --oneline -5", "ls -la /srv/app && cat README.md"):
+        assert capture.redact(command) == command
+
+
+def test_a_huge_command_costs_nothing(tmp_path):
+    """The Stop hook has a deadline; a pasted blob must not spend it on pattern matching."""
+    import time
+
+    rows = [_user("go", "u1"), _assistant(_tool("Bash", "t1", command="echo " + "a1-" * 300_000)), _assistant("ok")]
+    started = time.perf_counter()
+    turn = _last(tmp_path, *rows)
+
+    assert time.perf_counter() - started < 2
+    assert max(map(len, turn.text.splitlines())) < capture.TOOL_LINE_CHARS + 40
+
+
+# --- one entry per turn ---------------------------------------------------------
+
+
+def _entry(turn: str, summary: str, clock: str = "12:34", session: str = "session-a") -> str:
+    return f"### {clock}\n<!-- session:{session} turn:{turn} transcript:/tmp/{session}.jsonl -->\n{summary}\n\n"
+
+
+def test_a_turn_that_ends_again_replaces_its_entry(tmp_path):
+    memory = tmp_path / "memory"
+    _append(memory, summary="- Waiting for the subagent.")
+
+    path = _append(memory, summary="- The subagent finished.", now=NOW.replace(hour=13))
+
+    assert path.read_text(encoding="utf-8") == "\n## Session 12:34\n\n" + _entry(
+        "turn-a", "- The subagent finished.", "13:34"
+    )
+    assert [p.name for p in memory.iterdir()] == ["2026-07-23.md"]  # no temporary left behind
+
+
+def test_replacing_an_entry_keeps_the_entries_around_it(tmp_path):
+    memory = tmp_path / "memory"
+    _append(memory, turn_uuid="turn-0", summary="- Before.")
+    _append(memory, summary="- Partial.")
+    _append(
+        memory, session_id="session-b", turn_uuid="turn-b", transcript_path="/tmp/session-b.jsonl", summary="- Other."
+    )
+
+    path = _append(memory, summary="- Complete.")
+
+    assert path.read_text(encoding="utf-8") == (
+        "\n## Session 12:34\n\n"
+        + _entry("turn-0", "- Before.")
+        + "\n## Session 12:34\n\n"
+        + _entry("turn-b", "- Other.", session="session-b")
+        + _entry("turn-a", "- Complete.")
+    )
+
+
+def test_replacing_the_only_entry_of_a_session_moves_its_heading(tmp_path):
+    memory = tmp_path / "memory"
+    _append(memory, summary="- Partial.")
+    _append(
+        memory, session_id="session-b", turn_uuid="turn-b", transcript_path="/tmp/session-b.jsonl", summary="- Other."
+    )
+
+    path = _append(memory, summary="- Complete.")
+
+    assert path.read_text(encoding="utf-8") == (
+        "\n## Session 12:34\n\n"
+        + _entry("turn-b", "- Other.", session="session-b")
+        + "\n## Session 12:34\n\n"
+        + _entry("turn-a", "- Complete.")
+    )
+
+
+def test_a_failed_summary_never_replaces_a_good_one(tmp_path):
+    memory = tmp_path / "memory"
+    path = _append(memory, summary="- A good summary.")
+    before = path.read_text(encoding="utf-8")
+
+    _append(memory, summary=capture.unavailable_line("summarizer timed out"))
+    assert path.read_text(encoding="utf-8") == before
+
+    _append(memory, turn_uuid="turn-z", summary=capture.unavailable_line("summarizer timed out"))
+    _append(memory, turn_uuid="turn-z", summary="- Worked this time.")
+    text = path.read_text(encoding="utf-8")
+    assert "unavailable" not in text and "- Worked this time." in text
+
+
+def test_replacing_an_entry_preserves_foreign_bytes(tmp_path):
+    memory = tmp_path / "memory"
+    path = _append(memory, turn_uuid="turn-0", summary="- Before.")
+    with open(path, "ab") as handle:
+        handle.write(b"hand-written caf\xe9\r\n\n")
+    _append(memory, summary="- Partial.")
+
+    _append(memory, summary="- Complete.")
+
+    assert b"hand-written caf\xe9\r\n" in path.read_bytes()
+    assert b"Partial" not in path.read_bytes()
+
+
+def test_concurrent_writers_lose_no_entry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    memory = tmp_path / "memory"
+
+    def write(number: int) -> None:
+        session = f"session-{number % 4}"
+        for step in range(5):  # the same turn ends five times
+            _append(memory, session_id=session, turn_uuid=f"turn-{number}", summary=f"- step {step}")
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(write, range(16)))
+
+    text = (memory / "2026-07-23.md").read_text(encoding="utf-8")
+    assert sorted(line for line in text.splitlines() if line.startswith("- ")) == ["- step 4"] * 16
+    assert text.count("<!-- session:") == 16

@@ -30,8 +30,10 @@ import click
 from . import capture, config
 
 RECENT_MEMORY_MAX_LINES = 40
-# Claude Code head-truncates inline hook context at roughly 2 KB; stay under it.
-RECENT_MEMORY_MAX_BYTES = 1800
+# Claude Code keeps up to 10,000 characters of hook context and swaps anything longer for a 2,000
+# character preview. This is about four entries. Codex documents no limit: it keeps the old one.
+RECENT_MEMORY_MAX_BYTES = 6000
+CODEX_RECENT_MEMORY_MAX_BYTES = 1800
 _DAILY_JOURNAL = re.compile(r"^\d{4}-\d{2}-\d{2}(-[A-Za-z0-9_-]+)?\.md$")  # optional per-writer suffix
 _H2 = re.compile(r"^##\s")
 _H34 = re.compile(r"^#{3,4}\s")
@@ -87,9 +89,9 @@ def read_payload(stream=None, timeout: float = 2.0) -> dict:
     return _as_dict(buffer) or {}
 
 
-def resolve_project_dir(payload: dict) -> Path:
-    """``CLAUDE_PROJECT_DIR`` > payload cwd > process cwd, then the git root."""
-    override = os.environ.get("CLAUDE_PROJECT_DIR") or ""
+def resolve_project_dir(payload: dict, explicit: str = "") -> Path:
+    """*explicit* > ``CLAUDE_PROJECT_DIR`` > payload cwd > process cwd, then the git root."""
+    override = explicit or os.environ.get("CLAUDE_PROJECT_DIR") or ""
     payload_cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
     if override and Path(override).is_dir():
         directory = Path(override)
@@ -186,8 +188,11 @@ def pending_dir(project_dir: str | os.PathLike[str]) -> Path:
     return memsearch_mini_dir(project_dir) / "pending"
 
 
-def _pending_write(project_dir: Path, turn, now: datetime) -> Path | None:
-    """Record a turn about to be summarized; ``None`` when the record could not be written."""
+def _pending_write(project_dir: Path, turn, now: datetime, *, rewrites: bool = False) -> Path | None:
+    """Record a turn about to be summarized; ``None`` when the record could not be written.
+
+    ``rewrites`` says the journal already holds an entry for this turn, from an earlier Stop.
+    """
     if not turn.transcript_path or not turn.turn_uuid:
         return None
     directory = pending_dir(project_dir)
@@ -198,6 +203,7 @@ def _pending_write(project_dir: Path, turn, now: datetime) -> Path | None:
         "session_id": turn.session_id,
         "turn_uuid": turn.turn_uuid,
         "transcript_path": turn.transcript_path,
+        "rewrites": rewrites,
     }
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -207,6 +213,21 @@ def _pending_write(project_dir: Path, turn, now: datetime) -> Path | None:
     except OSError:
         traceback.print_exc(file=sys.stderr)
         return None
+
+
+def _superseded(path: Path | None, now: datetime) -> bool:
+    """Whether a later Stop of the same turn took over the record written at *now*.
+
+    Two Stops of one turn share the record's name and can overlap, and the earlier one may finish
+    last. Its summary covers less, so it must neither replace the newer entry nor drop the record.
+    """
+    if path is None:
+        return False
+    try:
+        work = _as_dict(path.read_text(encoding="utf-8", errors="replace")) or {}
+    except OSError:
+        return True  # the later Stop finished first and removed it
+    return work.get("now") != now.isoformat()
 
 
 def _pending_discard(path: Path | None) -> None:
@@ -276,7 +297,7 @@ def _pending_claim(path: Path) -> Path | None:
 
 
 def _already_journaled(memory: Path, turn_uuid: str, stamp: datetime, suffix: str) -> bool:
-    """The append may have landed before the worker died: never write a turn twice."""
+    """Whether the journal of *stamp*'s day holds an entry for this turn."""
     journal = memory / f"{stamp:%Y-%m-%d}{suffix}.md"
     try:
         return f"turn:{turn_uuid}" in journal.read_text(encoding="utf-8", errors="replace")
@@ -417,7 +438,25 @@ def _tail_within_bytes(lines: list[str], budget: int) -> list[str]:
     return lines[start:]
 
 
-def recent_memory(memory: Path) -> str:
+def _missing_summaries(memory: Path) -> str:
+    """Status suffix when the newest journal holds turns whose summary failed.
+
+    The Stop hook is async and nothing it prints reaches the user, so this is where a summarizer
+    that stopped working (rate limit, expired key, retired model) becomes visible.
+    """
+    try:
+        newest = max(p for p in memory.iterdir() if _DAILY_JOURNAL.match(p.name) and p.is_file())
+        lines = newest.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    failed = [line for line in lines if line.startswith(capture.UNAVAILABLE_PREFIX)]
+    if not failed:
+        return ""
+    reason = failed[-1][len(capture.UNAVAILABLE_PREFIX) :].split(";")[0]
+    return f" | WARNING: {len(failed)} turn(s) without a summary in {newest.name} (last: {reason})"
+
+
+def recent_memory(memory: Path, max_bytes: int = RECENT_MEMORY_MAX_BYTES) -> str:
     """Cold-start context: the two newest journals, newest first, within budget."""
     try:
         journals = sorted((p for p in memory.iterdir() if _DAILY_JOURNAL.match(p.name) and p.is_file()), reverse=True)[
@@ -431,7 +470,7 @@ def recent_memory(memory: Path) -> str:
     found = False
     for path in journals:
         header = f"## {path.name}\n"
-        budget = RECENT_MEMORY_MAX_BYTES - len((context + header + "\n\n").encode("utf-8"))
+        budget = max_bytes - len((context + header + "\n\n").encode("utf-8"))
         if budget <= 0:
             break
         candidate = _preview_sections(path, RECENT_MEMORY_MAX_LINES)
@@ -442,7 +481,7 @@ def recent_memory(memory: Path) -> str:
             break  # not even the newest whole line fits; older ones cannot either
         context += header + "\n".join(trimmed) + "\n\n"
         found = True
-        if len(context.encode("utf-8")) >= RECENT_MEMORY_MAX_BYTES:
+        if len(context.encode("utf-8")) >= max_bytes:
             break
     return context if found else ""
 
@@ -532,7 +571,8 @@ def session_start(platform: str) -> None:
         _emit({"systemMessage": status + problem})
         return
     index_status, stale = _index_state(memsearch_mini_dir(project_dir) / "index.db", memory)
-    status += f" | index: {index_status} | memory: {memory}" + _summarize_warning(cfg)
+    status += f" | index: {index_status} | memory: {memory}"
+    status += _summarize_warning(cfg) or _missing_summaries(memory)
     if stale:
         _spawn_detached(_index_argv(memory), project_dir, _reindex_env())
     try:
@@ -543,18 +583,20 @@ def session_start(platform: str) -> None:
     if pending:
         status += f" | {pending}"
     result = {"systemMessage": status}
-    context = recent_memory(memory)
+    context = recent_memory(memory, CODEX_RECENT_MEMORY_MAX_BYTES if platform == "codex" else RECENT_MEMORY_MAX_BYTES)
     if context:
         result["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": context}
     _emit(result)
 
 
-def _summarize_and_append(cfg, platform: str, turn, memory: Path, project_dir: Path, now=None) -> str:
-    """Journal the turn; returns the summarizer's failure reason, or "" when it produced bullets."""
+def _summarize_and_append(cfg, platform: str, turn, memory: Path, project_dir: Path, now=None, pending=None) -> None:
+    """Journal the turn, unless a later Stop of the same turn replaced the *pending* record."""
+    suffix = capture.journal_suffix(cfg)
+    notes = capture.journaled_notes(memory, turn, now, suffix)
     summary, reason = capture.summarize_turn(
         cfg,
         platform,
-        turn.text,
+        f"{turn.text}\n\n{capture.NOTES_HEADER}\n{notes}" if notes else turn.text,
         prompt=capture.load_prompt(cfg, platform, project_dir),
         cwd=project_dir,
     )
@@ -562,6 +604,8 @@ def _summarize_and_append(cfg, platform: str, turn, memory: Path, project_dir: P
         summary = capture.mechanical_summary(turn.user_question, turn.last_message, turn.text)
     if not summary.strip():
         summary = capture.unavailable_line(reason)
+    if _superseded(pending, now):
+        return
     capture.append_to_journal(
         memory,
         session_id=turn.session_id,
@@ -570,9 +614,8 @@ def _summarize_and_append(cfg, platform: str, turn, memory: Path, project_dir: P
         summary=summary,
         anchor_kind="rollout" if platform == "codex" else "transcript",
         now=now,
-        suffix=capture.journal_suffix(cfg),
+        suffix=suffix,
     )
-    return reason
 
 
 @hook.command("stop")
@@ -616,20 +659,17 @@ def stop(platform: str) -> None:
         _codex_handoff(turn, memory, project_dir)
         return
     now = datetime.now()
-    pending = _pending_write(project_dir, turn, now)
-    reason = _summarize_and_append(cfg, platform, turn, memory, project_dir, now=now)
-    _pending_discard(pending)
+    rewrites = _already_journaled(memory, turn.turn_uuid, now, capture.journal_suffix(cfg))
+    pending = _pending_write(project_dir, turn, now, rewrites=rewrites)
+    _summarize_and_append(cfg, platform, turn, memory, project_dir, now=now, pending=pending)
+    if not _superseded(pending, now):
+        _pending_discard(pending)
     _spawn_detached(_index_argv(memory), project_dir, _reindex_env())
-    # The host shows systemMessage once this async hook completes: a quiet "safe to quit now".
-    message = (
-        "[memsearch-mini] turn captured"
-        if not reason
-        else f"[memsearch-mini] turn recorded without a summary ({reason})"
-    )
-    recovery = _sweep_pending(project_dir)
-    if recovery:
-        message += f" | {recovery}"
-    _emit({"systemMessage": message})
+    _sweep_pending(project_dir)
+    # Claude Code hands an async hook's systemMessage to the model on its next turn and never shows
+    # it to the user, so a status line here would only be noise in the conversation. A summarizer
+    # that keeps failing is reported by SessionStart, where the user does see it.
+    _emit({})
 
 
 def _codex_handoff(turn, memory: Path, project_dir: Path) -> None:
@@ -718,7 +758,10 @@ def recover(project_dir: str) -> None:
                 session_id=str(work.get("session_id") or ""),
                 turn_uuid=turn_uuid,
             )
-            if turn.usable and turn.turn_uuid == turn_uuid and not _already_journaled(memory, turn_uuid, stamp, suffix):
+            # The append may have landed before the worker died. An entry that was there before the
+            # dead Stop began is another matter: it covers less of the turn, so it is replaced.
+            done = not work.get("rewrites") and _already_journaled(memory, turn_uuid, stamp, suffix)
+            if turn.usable and turn.turn_uuid == turn_uuid and not done:
                 _summarize_and_append(cfg, "claude", turn, memory, project, now=stamp)
                 recovered += 1
         except Exception:

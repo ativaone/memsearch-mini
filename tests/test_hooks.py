@@ -421,7 +421,7 @@ def test_recent_memory_keeps_the_latest_entries_within_budget(project, spawns):
             "## Session 09:00",
             "### 09:00",
             "- OLDEST_ENTRY",
-            *[f"- {FILLER}-{index}" for index in range(30)],
+            *[f"- {FILLER}-{index}" for index in range(38)],
             "",
             "## Session 17:00",
             "### 17:00",
@@ -444,7 +444,7 @@ def test_recent_memory_prioritizes_the_newest_journal(project, spawns):
             "",
             "## Session 17:00",
             "### 17:00",
-            *[f"- {FILLER}-{index}" for index in range(20)],
+            *[f"- {FILLER}-{index}" for index in range(34)],
             "- TODAY_LATEST_MARKER",
             "",
         ]
@@ -478,7 +478,9 @@ def test_recent_memory_injects_both_journals_when_they_fit(project, spawns):
 
 
 def test_recent_memory_stops_when_the_newest_entry_exceeds_the_budget(project, spawns):
-    newest = f"# 2026-08-19\n\n## Session 17:00\n### 17:00\n- NEWEST_OVERSIZED_ENTRY {'x' * 2000}\n"
+    newest = (
+        f"# 2026-08-19\n\n## Session 17:00\n### 17:00\n- NEWEST_OVERSIZED_ENTRY {'x' * hooks.RECENT_MEMORY_MAX_BYTES}\n"
+    )
     older = "# 2026-08-18\n\n## Session 16:00\n### 16:00\n- OLD_DAY_MARKER\n"
 
     context = _context(project, {"2026-08-18.md": older, "2026-08-19.md": newest})
@@ -493,7 +495,7 @@ def test_recent_memory_trims_multibyte_text_on_line_boundaries(project, spawns):
             "",
             "## Session 17:00",
             "### 17:00",
-            *[f"- 用户讨论了新的检索策略 需要保留完整中文内容 {index}" for index in range(50)],
+            *[f"- 用户讨论了新的检索策略 需要保留完整中文内容 {index}" for index in range(150)],
             "- 最新记录: 需要优先保存",
             "",
         ]
@@ -567,7 +569,7 @@ def test_claude_stop_summarizes_and_appends(project, spawns, tmp_path):
 
     payload = _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)}))
 
-    assert payload == {"systemMessage": "[memsearch-mini] turn captured"}
+    assert payload == {}  # async: a systemMessage would land in the model's context, not on screen
     journals = list(_memory(project).glob("*.md"))
     text = journals[0].read_text(encoding="utf-8")
     assert text.startswith("\n## Session ")
@@ -582,9 +584,7 @@ def test_claude_stop_records_the_failure_instead_of_the_transcript(project, spaw
 
     payload = _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)}))
 
-    assert payload == {
-        "systemMessage": "[memsearch-mini] turn recorded without a summary (summarizer exited with status 3)"
-    }
+    assert payload == {}
     text = next(iter(_memory(project).glob("*.md"))).read_text(encoding="utf-8")
     assert "- Memory summary unavailable: summarizer exited with status 3;" in text
     assert "Summarize this session" not in text  # never persist raw transcript text
@@ -649,7 +649,7 @@ def test_claude_stop_summarizes_through_the_vendor_api(project, spawns, tmp_path
         server.shutdown()
         server.server_close()
 
-    assert payload == {"systemMessage": "[memsearch-mini] turn captured"}
+    assert payload == {}
     text = next(iter(_memory(project).glob("*.md"))).read_text(encoding="utf-8")
     assert text.endswith("- The API summarized it.\n\n")
     assert not (tmp_path / "home" / "claude.calls").exists()  # the host CLI is never started
@@ -661,7 +661,7 @@ def test_claude_stop_journals_a_misconfigured_api_with_the_anchor(project, spawn
 
     payload = _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)}))
 
-    assert payload == {"systemMessage": "[memsearch-mini] turn recorded without a summary (summarize.model not set)"}
+    assert payload == {}
     text = next(iter(_memory(project).glob("*.md"))).read_text(encoding="utf-8")
     assert "- Memory summary unavailable: summarize.model not set;" in text
     assert f"<!-- session:session-a turn:turn-a transcript:{transcript} -->" in text
@@ -784,16 +784,16 @@ def test_claude_stop_records_the_turn_before_summarizing_and_forgets_it_after(pr
     seen: list[dict] = []
     real = hooks._summarize_and_append
 
-    def spy(cfg, platform, turn, memory, project_dir, now=None):
+    def spy(cfg, platform, turn, memory, project_dir, now=None, pending=None):
         seen.extend(json.loads(p.read_text(encoding="utf-8")) for p in _pending(project).glob("*.json"))
-        real(cfg, platform, turn, memory, project_dir, now=now)
+        real(cfg, platform, turn, memory, project_dir, now=now, pending=pending)
 
     monkeypatch.setattr(hooks, "_summarize_and_append", spy)
     _fake_bin(tmp_path, "claude", 'echo "- A summary."\n')
 
     payload = _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)}))
 
-    assert payload == {"systemMessage": "[memsearch-mini] turn captured"}
+    assert payload == {}
     assert [(r["session_id"], r["turn_uuid"], r["transcript_path"]) for r in seen] == [
         ("session-a", "turn-a", str(transcript))
     ]
@@ -843,9 +843,7 @@ def test_session_start_and_stop_hand_stale_records_to_a_detached_worker(project,
     fresh = _claude_transcript(tmp_path / "session-b.jsonl", uuid="turn-b")
     payload = _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(fresh)}))
     assert [call[0] for call in spawns] == [hooks._index_argv(_memory(project)), recover]
-    assert payload == {
-        "systemMessage": "[memsearch-mini] turn captured | recovering 1 earlier turn(s) in the background"
-    }
+    assert payload == {}
 
 
 def test_recover_journals_the_turn_into_the_day_it_happened(project, tmp_path, monkeypatch):
@@ -1064,3 +1062,95 @@ def test_session_start_survives_a_failing_sweep(project, spawns, venvs, monkeypa
     payload = _json(_invoke(["session-start", "--platform", "claude"]))
 
     assert f"memory: {_memory(project)}" in payload["systemMessage"]  # the hook ran to the end
+
+
+# --- a turn that ends more than once --------------------------------------------
+
+
+def test_a_second_stop_of_the_same_turn_replaces_the_entry(project, spawns, tmp_path):
+    transcript = _claude_transcript(tmp_path / "session-a.jsonl", uuid="turn-a")
+    for summary in ("- Waiting for the subagent.", "- The subagent finished."):
+        _fake_bin(tmp_path, "claude", f'echo "{summary}"\n')
+        assert _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)})) == {}
+
+    text = "".join(p.read_text(encoding="utf-8") for p in _memory(project).glob("*.md"))
+    assert text.count("turn:turn-a ") == 1
+    assert "- The subagent finished." in text and "Waiting" not in text
+    assert list(_pending(project).iterdir()) == []
+
+
+def test_the_summarizer_sees_the_notes_it_is_about_to_replace(project, spawns, tmp_path, monkeypatch):
+    """The journal outlives the transcript: replacing an entry must not lose what only it said."""
+    transcript = _claude_transcript(tmp_path / "session-a.jsonl", uuid="turn-a")
+    inputs: list[str] = []
+    replies = [("", "summarizer timed out"), ("- FIRST_FACT in store.py.", ""), ("- Both facts.", "")]
+
+    def summarizer(cfg, platform, text, **kwargs):
+        inputs.append(text)
+        return replies[len(inputs) - 1]
+
+    monkeypatch.setattr(hooks.capture, "summarize_turn", summarizer)
+    for _ in replies:
+        _invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)})
+
+    assert hooks.capture.NOTES_HEADER not in inputs[0]
+    assert hooks.capture.NOTES_HEADER not in inputs[1]  # a failure notice holds nothing worth keeping
+    assert inputs[2].endswith(f"{hooks.capture.NOTES_HEADER}\n- FIRST_FACT in store.py.")
+
+
+def test_an_overtaken_stop_leaves_the_journal_and_the_record_alone(project, spawns, tmp_path, monkeypatch):
+    """Two Stops of one turn overlap and the older one finishes last: its summary covers less."""
+    transcript = _claude_transcript(tmp_path / "session-a.jsonl", uuid="turn-a")
+
+    def overtaken(cfg, platform, text, **kwargs):
+        _pending_record(project, transcript, now="2099-01-01T00:00:00")  # the later Stop starts
+        return "- Older and shorter.", ""
+
+    monkeypatch.setattr(hooks.capture, "summarize_turn", overtaken)
+
+    assert _json(_invoke(["stop", "--platform", "claude"], {"transcript_path": str(transcript)})) == {}
+
+    assert list(_memory(project).glob("*.md")) == []
+    assert [p.name for p in _pending(project).iterdir()] == ["session-a-turn-a.json"]
+
+
+def test_recover_replaces_the_entry_an_earlier_stop_wrote(project, tmp_path, monkeypatch):
+    """The entry predates the Stop that died, so it is a partial account and not a duplicate."""
+    _fake_bin(tmp_path, "claude", 'echo "- Complete."\n')
+    transcript = _claude_transcript(tmp_path / "session-a.jsonl", uuid="turn-a")
+    journal = _memory(project) / "2026-03-02.md"
+    journal.write_text(
+        f"\n## Session 09:00\n\n### 09:00\n<!-- session:session-a turn:turn-a transcript:{transcript} -->\n- Part.\n\n"
+    )
+    record = _pending_record(project, transcript)
+    record.write_text(json.dumps({**json.loads(record.read_text()), "rewrites": True}))
+    _age(record, hooks.PENDING_GRACE_SECONDS + 1)
+    monkeypatch.setattr(hooks, "_run_index", lambda memory, cwd: None)
+
+    _invoke(["recover", str(project)])
+
+    text = journal.read_text(encoding="utf-8")
+    assert "- Complete." in text and "- Part." not in text
+    assert text.count("turn:turn-a ") == 1
+
+
+def test_session_start_reports_turns_left_without_a_summary(project, spawns):
+    failed = "- Memory summary unavailable: summarizer returned HTTP 404; transcript content was omitted.\n"
+    (_memory(project) / "2026-08-18.md").write_text(failed * 3, encoding="utf-8")
+    (_memory(project) / "2026-08-19.md").write_text(f"### 09:00\n{failed}\n### 10:00\n{failed}", encoding="utf-8")
+
+    message = _json(_invoke(["session-start", "--platform", "claude"]))["systemMessage"]
+
+    assert "WARNING: 2 turn(s) without a summary in 2026-08-19.md (last: summarizer returned HTTP 404)" in message
+
+
+def test_codex_keeps_the_smaller_recent_memory_budget(project, spawns):
+    journal = "## Session 17:00\n### 17:00\n" + "".join(f"- {FILLER}-{index}\n" for index in range(30))
+    (_memory(project) / "2026-08-19.md").write_text(journal, encoding="utf-8")
+
+    sizes = {}
+    for platform in ("claude", "codex"):
+        payload = _json(_invoke(["session-start", "--platform", platform]))
+        sizes[platform] = len(payload["hookSpecificOutput"]["additionalContext"].encode("utf-8"))
+
+    assert sizes["codex"] <= hooks.CODEX_RECENT_MEMORY_MAX_BYTES < sizes["claude"] <= hooks.RECENT_MEMORY_MAX_BYTES

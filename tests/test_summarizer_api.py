@@ -92,7 +92,7 @@ def _prompt_and_transcript(provider: str, body: dict) -> tuple[str, str]:
         assert body["model"] == "m-1"
         return body["messages"][0]["content"], body["messages"][1]["content"]
     if provider == "anthropic":
-        assert (body["model"], body["max_tokens"]) == ("m-1", 1024)
+        assert (body["model"], body["max_tokens"]) == ("m-1", summarizer_api.ANTHROPIC_MAX_TOKENS)
         return body["system"], body["messages"][0]["content"]
     return body["systemInstruction"]["parts"][0]["text"], body["contents"][0]["parts"][0]["text"]
 

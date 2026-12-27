@@ -16,7 +16,9 @@ from .capture import output_problem
 
 USER_AGENT = "memsearch-mini"
 ANTHROPIC_VERSION = "2023-06-01"
-ANTHROPIC_MAX_TOKENS = 1024
+# A ceiling, not a cost. Current Claude models think by default and that counts towards it: with a
+# tight one the reply can end before its first word of text.
+ANTHROPIC_MAX_TOKENS = 8192
 
 
 def _openai(model: str, prompt: str, user: str, api_key: str, root: str) -> tuple[str, dict, dict]:
